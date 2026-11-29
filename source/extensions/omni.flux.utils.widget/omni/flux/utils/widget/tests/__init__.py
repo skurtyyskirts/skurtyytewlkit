@@ -26,6 +26,7 @@ from .unit.test_gradient import TestGradientUtils
 from .unit.test_grouped_keys_model import TestInMemoryGroupedKeysModel
 from .unit.test_prim_string_field import TestUsdPrimNameFieldStyle
 from .unit.test_drag_field import TestBoundedNumericDragBase
+from .unit.test_resources import TestResources
 from .unit.test_scrolling_tree_widget import TestScrollingTreeWidget
 from .unit.test_search import TestSearch
 from .unit.test_tree_widget.test_item import TestTreeItemBase
@@ -47,6 +48,7 @@ __all__ = [
     "TestHoverHelper",
     "TestInMemoryGroupedKeysModel",
     "TestPropertyCollapsableFrame",
+    "TestResources",
     "TestScrollingTreeWidget",
     "TestScrollingTreeWidgetLifecycle",
     "TestSearch",

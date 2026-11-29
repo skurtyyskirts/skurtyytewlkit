@@ -2,6 +2,12 @@
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [2.3.0]
+
+### Added
+
+- Load a layout from the `user_layouts_dir` folder (`${data}/layouts` by default) in place of the shipped layout with the same file name.
+
 ## [2.2.1]
 
 ### Changed

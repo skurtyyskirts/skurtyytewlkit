@@ -40,6 +40,13 @@ Your resource extension should have this type of architecture:
 
 `data/images/background_images`
 
+## User layouts
+
+`get_quicklayout_config()` returns a layout from the resource extension's `data/layouts` folder. A user can replace
+one by saving a layout with the same file name in the `/exts/omni.flux.utils.widget/user_layouts_dir` folder
+(`${data}/layouts` by default). For example, `${data}/layouts/stagecraft_default_layout.json` replaces the RTX Remix
+workspace layout. A user layout that is not valid JSON is skipped with a warning, and the shipped layout loads instead.
+
 ## Bounded numeric fields
 
 `FloatBoundedDrag` and `IntBoundedDrag` apply hard limits through the model's existing pre-set callback. The callback

@@ -15,10 +15,14 @@
 * limitations under the License.
 """
 
+import json
 from pathlib import Path
 
 import carb.settings
+import carb.tokens
 import omni.kit.app
+
+_USER_LAYOUTS_DIR_SETTING = "/exts/omni.flux.utils.widget/user_layouts_dir"
 
 
 def _get_default_resources_ext() -> str | None:
@@ -180,9 +184,41 @@ def get_font_list(ext_name: str | None = None) -> dict[str, str]:
     return {font.stem: str(font) for font in _get_extension_root(ext_name).joinpath("data", "fonts").iterdir()}
 
 
+def _get_user_layout(name: str) -> str | None:
+    """
+    Get the user's layout that replaces the shipped layout of the same name
+
+    Args:
+        name: the name of the layout (without the extension)
+
+    Returns:
+        Path of the user's layout, or None when the user has no readable layout with that name
+    """
+    try:
+        layouts_dir = carb.settings.get_settings().get(_USER_LAYOUTS_DIR_SETTING)  # type: ignore kit
+    except RuntimeError:
+        # Carb not initialized (e.g., during docs build)
+        return None
+    if not layouts_dir:
+        return None
+    layout = Path(carb.tokens.get_tokens_interface().resolve(layouts_dir)).joinpath(f"{name}.json")
+    if not layout.is_file():
+        return None
+    try:
+        with open(layout, encoding="utf-8") as file:
+            json.load(file)
+    except (OSError, ValueError) as error:
+        carb.log_warn(f"Using the shipped layout instead of {layout}, which cannot be read: {error}")
+        return None
+    return str(layout)
+
+
 def get_quicklayout_config(name: str, ext_name: str | None = None) -> str | None:
     """
     Get QuickLayout layout JSON file path from a resource extension
+
+    A readable layout file with the same name in the /exts/omni.flux.utils.widget/user_layouts_dir folder replaces the
+    shipped layout.
 
     Args:
         name: the name of the layout to get (without the extension)
@@ -192,6 +228,9 @@ def get_quicklayout_config(name: str, ext_name: str | None = None) -> str | None
     Returns:
         Path of the layout
     """
+    user_layout = _get_user_layout(name)
+    if user_layout:
+        return user_layout
     if ext_name is None:
         ext_name = _get_default_resources_ext()
     if ext_name is None:
