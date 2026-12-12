@@ -24,7 +24,6 @@ __all__ = [
     "RANGE_PAIRS",
     "REAPPLIABLE_FIELDS",
     "SCENE_WARNING_FRACTION",
-    "SMOOTH_MERGE_CHILD_LIMIT",
     "ApplyTo",
     "CpuRaySurfacePicker",
     "EraseScope",
@@ -267,7 +266,6 @@ from .group_models import (
 from .groups import ScatterGroupsCore, group_settings
 from .instancing import (
     INSTANCER_ENTRY_LIMIT,
-    SMOOTH_MERGE_CHILD_LIMIT,
     brush_spec_paths,
     InstanceBlock,
     InstancedEraser,

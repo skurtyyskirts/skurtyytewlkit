@@ -1046,6 +1046,17 @@ class TestScatterBrushTool(omni.kit.test.AsyncTestCase):
         self.assertFalse(consumed)
         self.assertEqual(self._controller.settings.radius, _RADIUS)
 
+    async def test_on_wheel_without_b_held_tells_the_brush_the_artist_is_at_work(self):
+        # Arrange - the wheel zooms the camera here, which nothing else lets the brush know of
+        self._controller.set_mode(ScatterMode.PAINT)
+
+        # Act
+        with mock.patch.object(self._controller, "note_activity") as note_activity:
+            self._tool._on_wheel(self._viewport_api, 0.0, 1.0, 0)
+
+        # Assert
+        note_activity.assert_called_once_with()
+
     async def test_on_wheel_while_brush_off_is_not_consumed(self):
         # Arrange
         self._keys_down = {carb.input.KeyboardInput.B}

@@ -19,7 +19,6 @@ from __future__ import annotations
 
 __all__ = [
     "INSTANCER_ENTRY_LIMIT",
-    "SMOOTH_MERGE_CHILD_LIMIT",
     "InstanceBlock",
     "InstancedEraser",
     "InstancedPool",
@@ -127,14 +126,6 @@ _LOG_PREFIX = "[lightspeed.trex.scatter.core]"
 # follows instancers through this rather than through every attribute change on the stage, which a live edit of a
 # large stroke would otherwise flood it with.
 _CHANGE_LISTENERS: list[Callable[[Sdf.Layer, Sdf.Path], None]] = []
-
-SMOOTH_MERGE_CHILD_LIMIT = 12000
-"""Most children a container may hold for its placements to be merged a slice at a time.
-
-Taking some of a prim's children away costs the number it holds, in the layer and again on the stage, however few
-go: measured at about 5 ms a slice for 4,000 children, 13 ms for 12,000 and 110 ms for 40,000. Past this size
-merging the whole stroke in one edit is the lesser evil.
-"""
 
 INSTANCER_ENTRY_LIMIT = 4096
 """Entries an instancer holds before the next merge into its patch starts another one beside it.
@@ -440,7 +431,6 @@ class LooseMerge:
         # Per container, the names of its children as the merge found them, which un-merging restores.
         self._order: dict[Sdf.Path, tuple[str, ...]] = {}
         self._changed: set[Sdf.Path] = set()
-        self._largest_container = 0
         meshes = layer.GetPrimAtPath(ROOTNODE_MESHES)
         if meshes is None:
             return
@@ -466,7 +456,6 @@ class LooseMerge:
                 names.reverse()
                 self._pending.append((container.path, names))
                 self._order[container.path] = tuple(children)
-                self._largest_container = max(self._largest_container, len(children))
         self._pending.reverse()
 
     @property
@@ -488,11 +477,6 @@ class LooseMerge:
     def merged_count(self) -> int:
         """How many placements have been merged so far."""
         return sum(len(edit.block) for edit in self._edits)
-
-    @property
-    def largest_container(self) -> int:
-        """Children of the fullest container holding something to merge, counted when the merge was created."""
-        return self._largest_container
 
     @property
     def changed_instancers(self) -> set[Sdf.Path]:

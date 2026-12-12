@@ -550,6 +550,9 @@ class ScatterBrushTool:
 
     def _on_wheel(self, viewport_api: ViewportAPI | None, _x: float, y: float, _modifiers: int) -> bool:
         """Resize the brush radius while B is held; returns True when the wheel event was consumed."""
+        # Whatever the wheel turns out to do, zooming the camera included, the artist is at work: the brush holds
+        # its background merging off, which nothing but this event can tell it to do for a wheel.
+        get_scatter_brush_controller().note_activity()
         if not self._enabled or not self._is_viewport_active():
             return False
         if viewport_api is not None and viewport_api is not self._viewport_api:

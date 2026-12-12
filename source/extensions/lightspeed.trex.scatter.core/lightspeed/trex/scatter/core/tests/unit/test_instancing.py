@@ -734,17 +734,6 @@ class TestMergeAndSplit(omni.kit.test.AsyncTestCase):
         self.assertEqual(merged, 0)
         self.assertFalse(merge.done)
 
-    async def test_loose_merge_counts_the_children_of_the_fullest_container_it_merges_in(self):
-        # Arrange - the excluded placements are children too: removing the others still costs their number
-        paths = self._paint(3)
-        self._paint(5, container_path=_OTHER_CONTAINER_PATH)
-
-        # Act
-        merge = LooseMerge(self._layer, exclude=paths[:2])
-
-        # Assert
-        self.assertEqual(merge.largest_container, 5)
-
     async def test_merge_of_a_placement_whose_id_an_entry_already_holds_gives_it_a_fresh_one(self):
         # Arrange - the same name painted again once the first placement of that name was merged
         self._paint(1)
@@ -852,14 +841,29 @@ class TestInstancingCommands(omni.kit.test.AsyncTestCase):
             instance_others=instance_others,
         )
 
-    async def test_a_stroke_merges_the_stroke_before_it_and_keeps_itself_loose(self):
+    async def test_a_stroke_leaves_the_strokes_before_it_to_be_merged_after_it(self):
+        # Arrange
+        self._place(self._records(3))
+
+        # Act
+        self._place(self._records(2, start=3))
+
+        # Assert - nothing is merged at mouse-up, where the artist would have to wait for it
+        command = self._last_command()
+        self.assertEqual(self._entry_ids(), [])
+        self.assertTrue(command.merge_pending)
+        self.assertEqual(command.instanced_count, 0)
+        self.assertEqual(command.merged_instancers, set())
+
+    async def test_continue_merge_of_a_stroke_merges_the_stroke_before_it_and_keeps_itself_loose(self):
         # Arrange
         first = self._records(3)
         second = self._records(2, start=3)
         self._place(first)
+        self._place(second)
 
         # Act
-        self._place(second)
+        self._last_command().continue_merge()
 
         # Assert
         self.assertEqual(self._entry_ids(), [0, 1, 2])
@@ -872,6 +876,7 @@ class TestInstancingCommands(omni.kit.test.AsyncTestCase):
         self._place(first)
         before = self._layer.ExportToString()
         self._place(self._records(2, start=3))
+        self._last_command().continue_merge()
 
         # Act
         omni.kit.undo.undo()
@@ -883,6 +888,7 @@ class TestInstancingCommands(omni.kit.test.AsyncTestCase):
         # Arrange
         self._place(self._records(3))
         self._place(self._records(2, start=3))
+        self._last_command().continue_merge()
         merged = self._layer.ExportToString()
         omni.kit.undo.undo()
 
@@ -977,34 +983,16 @@ class TestInstancingCommands(omni.kit.test.AsyncTestCase):
         self.assertEqual(self._entry_ids(), [0, 2])
 
     def _place_after_a_stroke_of(self, count: int) -> list[PlacementRecord]:
-        """Paint ``count`` placements, if any, then two in a stroke whose commit leaves what is loose to be merged."""
+        """Paint ``count`` placements, if any, then two more in a stroke that has them to merge after it."""
         if count:
             self._place(self._records(count))
         second = self._records(2, start=max(count, 100))
-        # A commit that merges nothing itself stands in for one whose strokes before it are too many to merge then.
-        with mock.patch.object(_commands, "_COMMIT_MERGE_AT_MOST", 0):
-            self._place(second)
+        self._place(second)
         return second
 
     @staticmethod
     def _last_command():
         return omni.kit.undo.get_undo_stack()[-1].command
-
-    async def test_a_stroke_after_one_too_large_to_merge_at_mouse_up_leaves_all_of_it_pending(self):
-        # Arrange - more than one placement is too many here, standing in for the dozens that are
-        self._place(self._records(5))
-        second = self._records(2, start=5)
-
-        # Act
-        with mock.patch.object(_commands, "_COMMIT_MERGE_AT_MOST", 1):
-            self._place(second)
-
-        # Assert
-        command = self._last_command()
-        self.assertEqual(self._entry_ids(), [])
-        self.assertTrue(command.merge_pending)
-        self.assertEqual(command.instanced_count, 0)
-        self.assertEqual(command.merged_instancers, set())
 
     async def test_continue_merge_merges_what_the_stroke_left_until_none_is_pending(self):
         # Arrange
@@ -1022,16 +1010,16 @@ class TestInstancingCommands(omni.kit.test.AsyncTestCase):
         for record in second:
             self.assertIsNotNone(self._layer.GetPrimAtPath(record.prim_path))
 
-    async def test_continue_merge_with_nothing_pending_returns_no_instancer(self):
+    async def test_continue_merge_of_a_stroke_with_nothing_before_it_returns_no_instancer(self):
         # Arrange
         self._place(self._records(3))
-        self._place(self._records(2, start=3))
 
         # Act
         changed = self._last_command().continue_merge()
 
         # Assert
         self.assertEqual(changed, set())
+        self.assertFalse(self._last_command().merge_pending)
 
     async def test_undoing_both_strokes_after_a_merge_in_slices_leaves_the_layer_as_it_was_before_them(self):
         # Arrange
@@ -1095,30 +1083,12 @@ class TestInstancingCommands(omni.kit.test.AsyncTestCase):
         self.assertFalse(command.merge_pending)
         self.assertEqual(command.continue_merge(), set())
 
-    async def test_a_stroke_into_a_container_too_full_for_slices_merges_the_stroke_before_it_whole(self):
-        # Arrange - seven children are too many here, standing in for the thousands that are
-        self._place(self._records(5))
-
-        # Act
-        with (
-            mock.patch.object(_commands, "SMOOTH_MERGE_CHILD_LIMIT", 3),
-            mock.patch.object(_commands, "_COMMIT_MERGE_AT_MOST", 0),
-        ):
-            self._place(self._records(2, start=5))
-
-        # Assert
-        self.assertEqual(self._entry_ids(), [0, 1, 2, 3, 4])
-        self.assertFalse(self._last_command().merge_pending)
-
     async def test_a_stroke_with_more_loose_placements_before_it_than_it_may_leave_merges_the_oldest_at_once(self):
         # Arrange - three placements may be left for later here, standing in for the thousands that may
         self._place(self._records(8))
 
         # Act
-        with (
-            mock.patch.object(_commands, "_LOOSE_BACKLOG_LIMIT", 3),
-            mock.patch.object(_commands, "_COMMIT_MERGE_AT_MOST", 0),
-        ):
+        with mock.patch.object(_commands, "_LOOSE_BACKLOG_LIMIT", 3):
             self._place(self._records(2, start=100))
 
         # Assert - the five oldest at once, to get down to three, which are left for later

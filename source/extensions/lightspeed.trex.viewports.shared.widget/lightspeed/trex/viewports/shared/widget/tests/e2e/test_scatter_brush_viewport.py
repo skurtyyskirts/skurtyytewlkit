@@ -250,8 +250,12 @@ class TestScatterBrushViewportE2E(OmniUiTest):
         self.assertGreaterEqual(first_count, 1)
         self.assertEqual(0, instanced_entry_count(self._stage, _FLOOR_PROTOTYPE))
 
+        # The artist makes the brush a little bigger with B and the wheel before painting on. A wheel goes on
+        # reporting its last turn for the rest of the session, which the brush must not take for a mouse in use.
+        await self.__turn_wheel_with_b_held()
+
         # A second stroke over the same deck takes over as that stroke. The first is merged into the patch's
-        # instancer, a little at mouse-up and the rest over the updates that follow, and is no longer prims.
+        # instancer once the application has been quiet for a moment, and is no longer prims.
         await self.__drag(stroke)
         await self.__wait_for_background_merge()
         self.assertEqual(first_count, instanced_entry_count(self._stage, _FLOOR_PROTOTYPE))
@@ -347,14 +351,7 @@ class TestScatterBrushViewportE2E(OmniUiTest):
         camera_before = self.__camera_matrix()
 
         # Holding B turns the wheel into a brush-size control instead of a camera zoom.
-        await ui_test.input.emulate_keyboard(KeyboardEventType.KEY_PRESS, KeyboardInput.B)
-        await ui_test.human_delay()
-        try:
-            await ui_test.input.emulate_mouse_scroll(_WHEEL_UP_ONE_NOTCH)
-            await ui_test.human_delay(human_delay_speed=4)
-        finally:
-            await ui_test.input.emulate_keyboard(KeyboardEventType.KEY_RELEASE, KeyboardInput.B)
-            await ui_test.human_delay()
+        await self.__turn_wheel_with_b_held()
 
         self.assertGreater(self._controller.settings.radius, radius_before)
         self.assertEqual(camera_before, self.__camera_matrix())
@@ -516,6 +513,16 @@ class TestScatterBrushViewportE2E(OmniUiTest):
                     )
         finally:
             cache.destroy()
+
+    async def __turn_wheel_with_b_held(self):
+        await ui_test.input.emulate_keyboard(KeyboardEventType.KEY_PRESS, KeyboardInput.B)
+        await ui_test.human_delay()
+        try:
+            await ui_test.input.emulate_mouse_scroll(_WHEEL_UP_ONE_NOTCH)
+            await ui_test.human_delay(human_delay_speed=4)
+        finally:
+            await ui_test.input.emulate_keyboard(KeyboardEventType.KEY_RELEASE, KeyboardInput.B)
+            await ui_test.human_delay()
 
     async def __wait_for_background_merge(self, timeout: int = 600):
         # The brush says when it has finished merging the strokes before the last one; wait for that, as the

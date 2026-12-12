@@ -18,6 +18,7 @@
 __all__ = ["TestScatterBrushController", "TestScatterBrushControllerPreview", "TestScatterBrushControllerSingleton"]
 
 import contextlib
+import itertools
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -2643,16 +2644,20 @@ class TestScatterBrushControllerPreview(omni.kit.test.AsyncTestCase):
         )
 
     def _paint_with_merging_left(self) -> ScatterStrokeCommand:
-        """Paint six placements, then two more in a stroke that leaves the six to be merged after it."""
+        """Paint six placements, then two more in a stroke that has the six to merge after it."""
         self._paint_merging(6)
-        # A commit that merges nothing itself stands in for one whose strokes before it are too many to merge then.
-        with mock.patch.object(commands_module, "_COMMIT_MERGE_AT_MOST", 0):
-            self._paint_merging(2, start=6)
+        self._paint_merging(2, start=6)
         return omni.kit.undo.get_undo_stack()[-1].command
 
     def _merge_without_waiting_for_quiet(self) -> None:
         """Let the merge behind the preview start at once, as it does once the application has been quiet."""
         self._stack.enter_context(mock.patch.object(controller_module, "_MERGE_QUIET_SECONDS", 0.0))
+
+    async def _let_time_pass(self, clock: mock.Mock, seconds: float) -> None:
+        """Let the application update while the brush's clock advances a fifth of a second at each update."""
+        for _ in range(round(seconds / 0.2)):
+            clock.return_value += 0.2
+            await omni.kit.app.get_app().next_update_async()
 
     async def _until(self, done: Callable[[], bool]) -> None:
         """Let the application update until ``done`` says so, failing the test when it never does."""
@@ -2882,10 +2887,9 @@ class TestScatterBrushControllerPreview(omni.kit.test.AsyncTestCase):
         # Assert
         finished.assert_called_once_with()
 
-    async def test_begin_preview_of_a_stroke_with_nothing_left_to_merge_starts_no_merging(self):
+    async def test_begin_preview_of_a_stroke_with_nothing_before_it_starts_no_merging(self):
         # Arrange
         self._paint_merging(3)
-        self._paint_merging(2, start=3)
 
         # Act
         self.controller.begin_preview(self._CONTEXT)
@@ -2928,11 +2932,128 @@ class TestScatterBrushControllerPreview(omni.kit.test.AsyncTestCase):
         # Arrange - the camera is turned and a slider dragged with a button down
         command = self._paint_with_merging_left()
         self._merge_without_waiting_for_quiet()
-        self._stack.enter_context(mock.patch.object(controller_module, "_pointer_held", return_value=True))
+        self._stack.enter_context(mock.patch.object(controller_module, "_pointer_state", return_value=(True, None)))
         self.controller.begin_preview(self._CONTEXT)
 
         # Act
         for _ in range(4):
+            await omni.kit.app.get_app().next_update_async()
+
+        # Assert
+        self.assertTrue(self.controller.merging_in_background)
+        self.assertTrue(command.merge_pending)
+        self.assertEqual(command.instanced_count, 0)
+
+    async def test_merging_behind_the_preview_waits_while_the_mouse_is_moving(self):
+        # Arrange - the next stroke is aimed with no button down, ten pixels further on at every update
+        command = self._paint_with_merging_left()
+        self._merge_without_waiting_for_quiet()
+        places = itertools.count(step=10)
+        self._stack.enter_context(
+            mock.patch.object(
+                controller_module, "_pointer_state", side_effect=lambda: (False, (float(next(places)), 0.0))
+            )
+        )
+        self.controller.begin_preview(self._CONTEXT)
+
+        # Act
+        for _ in range(4):
+            await omni.kit.app.get_app().next_update_async()
+
+        # Assert
+        self.assertTrue(self.controller.merging_in_background)
+        self.assertTrue(command.merge_pending)
+        self.assertEqual(command.instanced_count, 0)
+
+    async def test_merging_behind_the_preview_goes_on_while_the_mouse_trembles_where_it_rests(self):
+        # Arrange - a hand lying on the mouse, or a pen held over a tablet: a pixel or two either way
+        command = self._paint_with_merging_left()
+        self._merge_without_waiting_for_quiet()
+        places = itertools.cycle((100.0, 101.0, 99.0, 102.0))
+        self._stack.enter_context(
+            mock.patch.object(controller_module, "_pointer_state", side_effect=lambda: (False, (next(places), 50.0)))
+        )
+        self.controller.begin_preview(self._CONTEXT)
+
+        # Act
+        await self._until(lambda: not self.controller.merging_in_background)
+
+        # Assert
+        self.assertFalse(command.merge_pending)
+        self.assertEqual(command.instanced_count, 6)
+
+    async def test_merging_behind_the_preview_starts_once_the_quiet_has_lasted_by_the_clock(self):
+        # Arrange - nothing held, moved or changed
+        command = self._paint_with_merging_left()
+        clock = self._stack.enter_context(mock.patch.object(controller_module, "_clock", return_value=0.0))
+        self.controller.begin_preview(self._CONTEXT)
+
+        # Act
+        await self._let_time_pass(clock, 1.6)
+
+        # Assert
+        self.assertFalse(command.merge_pending)
+        self.assertEqual(command.instanced_count, 6)
+
+    async def test_merging_behind_the_preview_waits_again_after_a_brush_setting_has_changed(self):
+        # Arrange - most of the quiet second gone by, then the radius changes, as B and the wheel make it
+        command = self._paint_with_merging_left()
+        clock = self._stack.enter_context(mock.patch.object(controller_module, "_clock", return_value=0.0))
+        self.controller.begin_preview(self._CONTEXT)
+        await self._let_time_pass(clock, 0.8)
+        self.controller.update_settings(radius=self.controller.settings.radius * 1.1)
+
+        # Act
+        await self._let_time_pass(clock, 0.8)
+
+        # Assert
+        self.assertTrue(self.controller.merging_in_background)
+        self.assertTrue(command.merge_pending)
+        self.assertEqual(command.instanced_count, 0)
+
+    async def test_merging_behind_the_preview_waits_again_after_activity_has_been_noted(self):
+        # Arrange - most of the quiet second gone by, then the wheel turns over the viewport
+        command = self._paint_with_merging_left()
+        clock = self._stack.enter_context(mock.patch.object(controller_module, "_clock", return_value=0.0))
+        self.controller.begin_preview(self._CONTEXT)
+        await self._let_time_pass(clock, 0.8)
+        self.controller.note_activity()
+
+        # Act
+        await self._let_time_pass(clock, 0.8)
+
+        # Assert
+        self.assertTrue(self.controller.merging_in_background)
+        self.assertTrue(command.merge_pending)
+        self.assertEqual(command.instanced_count, 0)
+
+    async def test_merging_behind_the_preview_waits_again_after_another_stroke_has_become_the_preview(self):
+        # Arrange - most of the quiet second gone by, then a third stroke is committed with no mouse to say so
+        self._paint_with_merging_left()
+        clock = self._stack.enter_context(mock.patch.object(controller_module, "_clock", return_value=0.0))
+        self.controller.begin_preview(self._CONTEXT)
+        await self._let_time_pass(clock, 0.8)
+        self._paint_merging(2, start=8)
+        command = omni.kit.undo.get_undo_stack()[-1].command
+        self.controller.begin_preview(self._CONTEXT)
+
+        # Act
+        await self._let_time_pass(clock, 0.8)
+
+        # Assert
+        self.assertTrue(self.controller.merging_in_background)
+        self.assertTrue(command.merge_pending)
+        self.assertEqual(command.instanced_count, 0)
+
+    async def test_merging_behind_the_preview_does_not_take_an_update_that_took_long_for_quiet(self):
+        # Arrange
+        command = self._paint_with_merging_left()
+        clock = self._stack.enter_context(mock.patch.object(controller_module, "_clock", return_value=0.0))
+        self.controller.begin_preview(self._CONTEXT)
+
+        # Act - one update five seconds long, as the one a heavy stroke is committed in can be, and two short ones
+        clock.return_value = 5.0
+        for _ in range(3):
             await omni.kit.app.get_app().next_update_async()
 
         # Assert

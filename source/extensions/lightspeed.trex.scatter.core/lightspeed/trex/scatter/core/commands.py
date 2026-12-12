@@ -39,14 +39,7 @@ import omni.usd
 from pxr import Sdf, Usd
 
 from .constants import SCATTER_GROUPS_LAYER_DATA_KEY, SCATTER_ORIGIN_ATTR
-from .instancing import (
-    SMOOTH_MERGE_CHILD_LIMIT,
-    InstancingEdit,
-    LooseMerge,
-    brush_spec_paths,
-    merge_loose_placements,
-    split_instancers,
-)
+from .instancing import InstancingEdit, LooseMerge, brush_spec_paths, merge_loose_placements, split_instancers
 from .placement import (
     PlacementRecord,
     PlacementTransform,
@@ -59,15 +52,14 @@ from .placement import (
 )
 
 _LOG_PREFIX = "[lightspeed.trex.scatter.core]"
-# Most placements of the strokes before it a stroke merges as it is committed, at mouse-up. A merge of any size
-# makes the renderer take stock of the scene, a tenth of a second in the toolkit viewport before the placements
-# themselves are counted, so one that would be cut short there is not begun: it is left whole for the moments the
-# artist is not painting in.
-_COMMIT_MERGE_AT_MOST = 32
-# Placements a stroke leaves for those moments, in each container. Past it the stroke merges the oldest at once, so
-# that painting on without a pause bounds what piles up, and with it the cost of every stamp in that container,
-# instead of ending in one merge of everything.
-_LOOSE_BACKLOG_LIMIT = 6000
+# Placements a stroke leaves waiting to be merged, in each container. A stroke merges nothing at mouse-up: a merge
+# of any size makes the renderer take stock of the scene, a tenth of a second and more in the toolkit viewport before
+# the placements themselves are counted, so it is all left for the moments the artist is not painting in. Past this
+# many waiting the stroke merges the oldest at once after all, which holds mouse-up for more than a millisecond a
+# placement, so the limit is where the measurements stop rather than where waiting starts to cost: in the viewport
+# test harness a frame and a stamp cost the same with 20,000 placements loose as with as many merged, and nothing
+# was measured beyond.
+_LOOSE_BACKLOG_LIMIT = 20000
 
 
 class ScatterStrokeKind(StrEnum):
@@ -93,12 +85,12 @@ class ScatterStrokeCommand(omni.kit.commands.Command):
     belongs to this stroke's undo step, so undoing the stroke gives that earlier stroke back as prims as well. An
     ERASE stroke undoes and repeats the instancer entries it erased the same way.
 
-    Merging thousands of placements takes seconds, which a stroke must not hold the mouse-up for. The first ``do()``
-    merges them there and then only when they are few. Otherwise it leaves them to :meth:`continue_merge`, which
-    whoever owns the update loop calls, between the artist's strokes, while this stroke is still the last thing
-    done; whatever it never gets to stays loose, for the next stroke to merge. Two things are still merged at once:
-    what a container holds beyond ``_LOOSE_BACKLOG_LIMIT`` placements to merge, so that stroke after stroke with no
-    pause between cannot pile them up, and a container too full to be merged a slice at a time, whole.
+    Merging placements holds the toolkit viewport for a tenth of a second and more than a millisecond for each of
+    them, which a stroke must not make the artist wait for at mouse-up. The first ``do()`` only decides what there
+    is to merge and leaves it to :meth:`continue_merge`, which whoever owns the update loop calls, between the
+    artist's strokes, while this stroke is still the last thing done; whatever it never gets to stays loose, for the
+    next stroke to merge. Only what a container holds beyond ``_LOOSE_BACKLOG_LIMIT`` placements waiting is merged
+    there and then, so that stroke after stroke with no pause between cannot pile them up without limit.
     """
 
     def __init__(
@@ -262,14 +254,7 @@ class ScatterStrokeCommand(omni.kit.commands.Command):
         merge = LooseMerge(layer, exclude=self._created_paths)
         # The merge's own list, which grows as continue_merge goes on, so undo always reverts all of it.
         self._instancing = merge.edits
-        stage = _context_stage(self._context_name)
-        if merge.largest_container > SMOOTH_MERGE_CHILD_LIMIT:
-            # Too full for slices: each would cost the size of the container. One pause now is the lesser evil.
-            merge.step(layer, stage)
-        else:
-            merge.trim(layer, stage, _LOOSE_BACKLOG_LIMIT)
-            if merge.pending_count <= _COMMIT_MERGE_AT_MOST:
-                merge.step(layer, stage)
+        merge.trim(layer, _context_stage(self._context_name), _LOOSE_BACKLOG_LIMIT)
         self._merge = None if merge.done else merge
 
 

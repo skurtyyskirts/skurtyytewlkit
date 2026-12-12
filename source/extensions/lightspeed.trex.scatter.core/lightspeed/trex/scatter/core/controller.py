@@ -101,22 +101,33 @@ _FLOOD_OVERSAMPLE = 4
 _FOREIGN_ASSETS_NOTE = "*assets of another project*"
 # Assets of another project a status names before it counts the rest, so the line stays readable.
 _FOREIGN_ASSETS_NAMED = 3
-# Seconds nothing may have been dragged for, and no mouse button held, before the strokes behind the previewed one
-# are merged. In the toolkit viewport a merge of any size costs a tenth of a second before its placements are
-# counted, and more than a millisecond for each of those, which is the renderer exchanging one mesh for another: it
-# cannot be made unfelt, only kept out of the artist's way.
+# Seconds the mouse must have been still, with nothing dragged, before the strokes behind the previewed one are
+# merged. In the toolkit viewport a merge of any size costs about four frames before its placements are counted, and
+# more than a millisecond for each of those, which is the renderer exchanging one mesh for another: it cannot be
+# made unfelt, only kept out of the artist's way.
 _MERGE_QUIET_SECONDS = 1.0
+# The most one update counts for towards that quiet. The update a heavy stroke is committed in can take seconds, and
+# an artist who waited through it has not been resting.
+_MERGE_QUIET_STEP = 0.25
 # Placements the first slice of a merge takes, and the most any slice does. Each slice takes twice the one before
 # while the application stays quiet: an artist who comes straight back to paint waits for a small one, and one who
 # has looked away for a few seconds is not kept waiting through a hundred of them. The largest holds the toolkit
-# viewport for about half a second, which is the longest the brush can be kept from answering.
+# viewport for about half a second in a scene of a few thousand placements and 0.7 s in one of 10,000, which is the
+# longest the brush can be kept from answering.
 _MERGE_SLICE_START = 16
 _MERGE_SLICE_LIMIT = 256
-_POINTER_BUTTONS = (
+# What the mouse reports while it is in use without a stroke saying so: a button held, as the camera is turned and a
+# slider dragged with. The wheel is deliberately not read here. Its value is the last turn it made, which it keeps
+# until the next one, so one turn would read as a wheel turning for the rest of the session and nothing would ever be
+# merged again; whoever receives a wheel event calls ``note_activity`` instead.
+_POINTER_INPUTS = (
     carb.input.MouseInput.LEFT_BUTTON,
     carb.input.MouseInput.RIGHT_BUTTON,
     carb.input.MouseInput.MIDDLE_BUTTON,
 )
+# Pixels the cursor may stray from where it came to rest and still be at rest: a hand lying on a mouse and a pen held
+# over a tablet are never quite still, and a merge that waited for them to be would not happen.
+_POINTER_REST_PIXELS = 4.0
 # Clock the quiet before a merge is timed with; tests replace it.
 _clock = time.perf_counter
 
@@ -243,6 +254,8 @@ class ScatterBrushController:
         self._preview: _StrokePreview | None = None
         # Merges, an update at a time, what the previewed stroke left loose of the strokes before it.
         self._merge_task: asyncio.Future | None = None
+        # Times the artist did something that merge cannot see for itself; it waits again whenever this changes.
+        self._activity_count = 0
 
         self.__on_mode_changed = Event(copy=True)
         self.__on_settings_changed = Event(copy=True)
@@ -952,6 +965,8 @@ class ScatterBrushController:
         # What the stroke merged as it was committed is shown now, not at the next update: for that one frame the
         # placements that became entries would be neither prims nor stand-in, and the patch would blink.
         flush_instancer_previews(command.merged_instancers)
+        # A stroke was painted this instant, however it was made, so the wait for a quiet moment starts here.
+        self.note_activity()
         self._merge_behind_preview()
         self.__on_preview_changed()
         return True
@@ -960,6 +975,15 @@ class ScatterBrushController:
     def merging_in_background(self) -> bool:
         """Whether strokes painted before the previewed one are still waiting to be, or being, merged."""
         return self._merge_task is not None and not self._merge_task.done()
+
+    def note_activity(self) -> None:
+        """Record that the artist is doing something now which neither the mouse nor a drag shows.
+
+        The merge behind the previewed stroke waits until the application has been quiet for a while. A turn of the
+        wheel, a typed value and a preset being loaded are none of a held button, a moving cursor or an interaction,
+        so whatever handles one says so here and the wait starts again. A changed brush setting does so by itself.
+        """
+        self._activity_count += 1
 
     def end_preview(self) -> None:
         """Stop previewing the last stroke; later edits of it are undo steps of their own."""
@@ -1085,10 +1109,10 @@ class ScatterBrushController:
     def _merge_behind_preview(self) -> None:
         """Start merging, between the artist's strokes, what the previewed stroke left loose of the ones before it.
 
-        A stroke merges the strokes before it at mouse-up only when they are few, so that mouse-up is not held for
-        the seconds a stroke of thousands takes. The rest is merged here for as long as that stroke is the preview,
-        which is to say while nothing else has been done: an edit made after the stroke may rely on those
-        placements still being prims.
+        A stroke merges nothing of the strokes before it at mouse-up, so that mouse-up is not held for the seconds
+        a stroke of thousands takes. They are merged here for as long as that stroke is the preview, which is to say
+        while nothing else has been done: an edit made after the stroke may rely on those placements still being
+        prims.
         """
         preview = self._preview
         if preview is None or not preview.command.merge_pending:
@@ -1106,16 +1130,19 @@ class ScatterBrushController:
         """Merge the previewed stroke's leftover, a slice at an update, once the application has been quiet a while.
 
         A merge cannot be made unfelt in the toolkit viewport, so it is kept out of the way instead. Nothing is
-        merged while anything is dragged, a paint stroke included, or a mouse button is held, nor for
-        ``_MERGE_QUIET_SECONDS`` after: that is when the artist paints, turns the camera or tunes the stroke. After
-        that each slice takes twice the placements of the one before, and starts small again whenever the quiet is
-        broken. A slice's stand-in entries are authored in the same update, so its placements never go missing for
-        a frame.
+        merged while anything is dragged, a paint stroke included, while a mouse button is held, the cursor is on
+        the move, or a stroke was just committed or a brush setting changed, nor for ``_MERGE_QUIET_SECONDS``
+        after: that is when the artist paints, aims the next stroke, turns the camera or tunes the stroke just
+        painted. After that each slice takes twice the placements of the one before, and starts small again
+        whenever the quiet is broken. A slice's stand-in entries are authored in the same update, so its placements
+        never go missing for a frame.
         """
         app = omni.kit.app.get_app()
         interactions = get_interactive_usd_notice_service()
-        quiet_since = _clock()
+        quiet_since = last_update = _clock()
         slice_size = _MERGE_SLICE_START
+        _held, rest = _pointer_state()
+        activity_seen = self._activity_count
         try:
             while True:
                 await app.next_update_async()
@@ -1123,7 +1150,17 @@ class ScatterBrushController:
                 if preview is None or not preview.command.merge_pending:
                     return
                 now = _clock()
-                if interactions.is_any_interaction_active() or _pointer_held():
+                # Whatever an update took beyond the step is not counted as quiet, by starting the quiet that
+                # much later.
+                quiet_since += max(now - last_update - _MERGE_QUIET_STEP, 0.0)
+                last_update = now
+                held, position = _pointer_state()
+                moved = _left_its_rest(position, rest)
+                if moved:
+                    rest = position
+                noted = self._activity_count != activity_seen
+                activity_seen = self._activity_count
+                if held or moved or noted or interactions.is_any_interaction_active():
                     quiet_since = now
                     slice_size = _MERGE_SLICE_START
                     continue
@@ -1175,6 +1212,7 @@ class ScatterBrushController:
         """Adopt validated settings, persist them and notify subscribers."""
         self._settings = settings
         self._settings.save_to_carb()
+        self.note_activity()
         self.__on_settings_changed(self._settings)
 
     def _find_asset(self, path: str) -> ScatterAssetEntry | None:
@@ -1415,17 +1453,35 @@ def flood_targets(
     )
 
 
-def _pointer_held() -> bool:
-    """Return whether a mouse button is held down in the application window.
+def _pointer_state() -> tuple[bool, tuple[float, float] | None]:
+    """Return whether a mouse button is held, and where the cursor is in the application window.
 
-    The camera is turned and a slider is dragged with a button down, and neither says so any other way.
+    The camera is turned, a slider dragged and the next stroke aimed with the mouse, and none of them says so any
+    other way. A caller compares the position with where the cursor last came to rest to tell whether it is moving.
+
+    Returns:
+        ``(held, position)``; the position is None when there is no application window to ask, as in a test run
+        without one.
     """
     window = omni.appwindow.get_default_app_window()
     mouse = None if window is None else window.get_mouse()
     if mouse is None:
-        return False
-    read = carb.input.acquire_input_interface().get_mouse_value
-    return any(read(mouse, button) for button in _POINTER_BUTTONS)
+        return False, None
+    iinput = carb.input.acquire_input_interface()
+    pixel_x, pixel_y = iinput.get_mouse_coords_pixel(mouse)
+    held = any(iinput.get_mouse_value(mouse, value) for value in _POINTER_INPUTS)
+    return held, (float(pixel_x), float(pixel_y))
+
+
+def _left_its_rest(position: tuple[float, float] | None, rest: tuple[float, float] | None) -> bool:
+    """Return whether the cursor is further than ``_POINTER_REST_PIXELS`` from where it came to rest.
+
+    A cursor that appears or disappears, as when the application window does, has moved. A position that is not a
+    number is nowhere, so it has not.
+    """
+    if position is None or rest is None:
+        return (position is None) != (rest is None)
+    return any(abs(now - before) > _POINTER_REST_PIXELS for now, before in zip(position, rest, strict=True))
 
 
 _DRIVERS: dict[str, ReapplyDriver] = {}
