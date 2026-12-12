@@ -102,9 +102,9 @@ _FOREIGN_ASSETS_NOTE = "*assets of another project*"
 # Assets of another project a status names before it counts the rest, so the line stays readable.
 _FOREIGN_ASSETS_NAMED = 3
 # Seconds the mouse must have been still, with nothing dragged, before the strokes behind the previewed one are
-# merged. In the toolkit viewport a merge of any size costs about four frames before its placements are counted, and
-# more than a millisecond for each of those, which is the renderer exchanging one mesh for another: it cannot be
-# made unfelt, only kept out of the artist's way.
+# merged. In the toolkit viewport a merge of any size costs a tenth of a second or more before its placements are
+# counted, and more than a millisecond for each of those, which is the renderer exchanging one mesh for another: it
+# cannot be made unfelt, only kept out of the artist's way.
 _MERGE_QUIET_SECONDS = 1.0
 # The most one update counts for towards that quiet. The update a heavy stroke is committed in can take seconds, and
 # an artist who waited through it has not been resting.

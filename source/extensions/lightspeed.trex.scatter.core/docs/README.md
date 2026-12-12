@@ -349,11 +349,11 @@ with the size of the capture or the strength of the settings:
   the others.
 - **Merging behind the brush.** Merging a stroke used to be done at the mouse-up of the stroke after it. In the
   toolkit viewport that is not a cost this extension can lower: HdRemix exchanges one mesh for another for every
-  placement that goes from a prim to an entry of the stand-in, and an edit of any size costs it about four frames
-  before that. Measured in the viewport test harness, a merge costs those four frames (0.11 s in a scene of 2,000
-  placements, 0.3 s in one of 10,000) plus 1.4 ms a placement (0.3 ms of it this extension's own reading, snapshot
+  placement that goes from a prim to an entry of the stand-in, and a merge of any size costs it a fixed time
+  before that, which grows with the scene. Measured in the viewport test harness, a merge costs that fixed time
+  (0.11 s in a scene of 2,000 placements, about 0.3 s in one of 10,000) plus 1.4 ms a placement (0.3 ms of it this extension's own reading, snapshot
   and removal), so the stroke after one of 2,000 placements held the application for 3 s at mouse-up. Cut into
-  slices of 20 it took 15 s at seven frames a second, since every slice pays the four frames again. So the merge is
+  slices of 20 it took 15 s at seven frames a second, since every slice pays the fixed time again. So the merge is
   neither done at mouse-up nor spread thin; it is moved to where the artist is not painting. A stroke merges nothing
   at mouse-up. Once the application has been quiet for a second, the merge runs in slices of 16, 32, 64 and so on up
   to 256 placements; the largest holds the viewport for about 0.45 s in a scene of a few thousand placements and
@@ -553,7 +553,7 @@ holds no state of its own:
 - The scene limit counts rendered prims, which is what the Toolkit pays in memory, not how heavy each asset is: an
   asset of fifty prims costs several times what one of eight does at the same count. A scene of large assets should be
   given a lower limit by hand
-- Merging a stroke still costs what it cost, about four frames and 1.4 ms a placement in the toolkit viewport; it
+- Merging a stroke still costs what it cost, 0.11 to 0.3 s and 1.4 ms a placement in the toolkit viewport; it
   is only no longer paid at mouse-up. It is paid once the application has been quiet for a second, in slices that
   hold the viewport for up to half a second in a scene of a few thousand placements and 0.7 to 0.9 s in one of
   10,000 to 16,000, and only while the stroke after it is the last thing done. Painting again, selecting or editing
