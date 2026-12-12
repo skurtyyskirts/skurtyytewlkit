@@ -21,6 +21,7 @@ __all__ = [
     "TestMeshSurfaceCache",
 ]
 
+import warnings
 from collections.abc import Sequence
 from unittest import mock
 
@@ -229,6 +230,34 @@ class TestGeometryFunctions(omni.kit.test.AsyncTestCase):
 
         # Assert
         np.testing.assert_allclose(geometry.face_normals, [[0.0, 0.0, -1.0]] * 2, atol=1e-12)
+
+    async def test_build_mesh_geometry_with_non_finite_authored_normals_ignores_them_without_warning(self):
+        # Captures carry garbage normals, some of them signalling NaNs, which numpy warns about when it widens them.
+        signalling_nan = [0x7FA00000, 0, 0]
+        down = [0, 0, 0xBF800000]
+        cases = [
+            # Corners 0 and 1 unusable: the finite corners still turn both triangles (0, 1, 2) and (0, 2, 3) down.
+            ("some corners", [signalling_nan, signalling_nan, down, down], [[0.0, 0.0, -1.0]] * 2),
+            # No usable corner at all: the faces keep the direction their winding gives them.
+            ("every corner", [signalling_nan] * 4, [[0.0, 0.0, 1.0]] * 2),
+        ]
+        for title, bits, expected in cases:
+            with self.subTest(title=title):
+                # Arrange
+                stage = Usd.Stage.CreateInMemory()
+                mesh = _define_quad_mesh(stage)
+                normals = np.array(bits, dtype=np.uint32).view(np.float32)
+                mesh.GetNormalsAttr().Set(Vt.Vec3fArray.FromNumpy(normals))
+                mesh.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
+
+                # Act
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    geometry = build_mesh_geometry(mesh.GetPrim())
+
+                # Assert
+                self.assertEqual([str(warning.message) for warning in caught], [])
+                np.testing.assert_allclose(geometry.face_normals, expected, atol=1e-12)
 
     async def test_build_mesh_geometry_with_authored_face_varying_normals_aligns_per_face(self):
         # Arrange

@@ -722,7 +722,11 @@ def _authored_corner_normals(
             interpolation = mesh.GetNormalsInterpolation()
     if not normals:
         return None
-    values = np.asarray(normals, dtype=np.float64).reshape(-1, 3)
+    # Captured meshes can carry garbage normals, some of them signalling NaNs that numpy warns about when it widens
+    # them. A corner without a usable normal is zeroed so that it has no say in which way its face points.
+    with np.errstate(invalid="ignore"):
+        values = np.array(normals, dtype=np.float64).reshape(-1, 3)
+    values[~np.isfinite(values).all(axis=1)] = 0.0
     triangle_count = triangles.shape[0]
     if interpolation in (UsdGeom.Tokens.vertex, UsdGeom.Tokens.varying):
         required = vertex_count
