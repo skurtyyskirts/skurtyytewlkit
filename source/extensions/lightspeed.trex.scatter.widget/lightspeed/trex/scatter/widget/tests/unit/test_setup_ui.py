@@ -26,6 +26,7 @@ import omni.kit.app
 import omni.kit.commands
 import omni.kit.test
 import omni.kit.undo
+import omni.usd
 from lightspeed.trex.scatter.core import controller as _controller_module
 from lightspeed.trex.scatter.core.controller import ScatterMode
 from lightspeed.trex.scatter.core.placement import PlacementRecord
@@ -736,6 +737,25 @@ class TestScatterPane(omni.kit.test.AsyncTestCase):
 
         # Assert
         self.assertEqual(self.pane._flood_estimate_label.text, f"Up to {cap * 3} prims")
+
+    async def test_opening_a_project_counts_the_anchor_instances_again(self):
+        # Arrange - the anchor path is the same, but the project that just opened shows it on more instances
+        cap = self.controller.settings.flood_max_instances
+        one_instance = _make_anchor_stage(1)
+        with mock.patch.object(
+            _setup_ui_module.omni.usd, "get_context", return_value=SimpleNamespace(get_stage=lambda: one_instance)
+        ):
+            self.controller.update_settings(target_mode=TargetMode.ANCHOR, anchor_prototype_path=_ANCHOR_PROTOTYPE)
+        three_instances = _make_anchor_stage(3)
+
+        with mock.patch.object(
+            _setup_ui_module.omni.usd, "get_context", return_value=SimpleNamespace(get_stage=lambda: three_instances)
+        ):
+            # Act
+            self.pane._on_stage_event(SimpleNamespace(type=int(omni.usd.StageEventType.OPENED)))
+
+        # Assert
+        self.assertEqual(self.pane._flood_estimate_label.text, f"Up to {cap * 3:,} prims")
 
     async def test_select_hit_surface_mode_after_replicated_anchor_resets_flood_estimate_to_cap(self):
         # Arrange
