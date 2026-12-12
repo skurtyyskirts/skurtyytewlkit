@@ -1,6 +1,10 @@
 # Changelog
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [3.3.4]
+### Fixed
+- Muted and unmuted layers with `SetFluxLayerMutenessCommand`, so unmuting a layer the project saved as muted also saves it as unmuted.
+
 ## [3.3.3]
 ### Changed
 - Point REST routing documentation at `lightspeed.trex.service.core`, which now serves the project and layer routes

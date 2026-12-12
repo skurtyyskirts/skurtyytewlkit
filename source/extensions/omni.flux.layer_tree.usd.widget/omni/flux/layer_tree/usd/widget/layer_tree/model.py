@@ -18,6 +18,7 @@
 import abc
 import asyncio
 import concurrent
+import threading
 import weakref
 from contextlib import contextmanager
 from enum import Enum
@@ -41,7 +42,7 @@ from omni.flux.utils.common.layer_utils import validate_edit_target as _validate
 from omni.flux.utils.widget.file_pickers.file_picker import open_file_picker as _open_file_picker
 from omni.flux.utils.widget.tree_widget import TreeModelBase as _TreeModelBase
 from omni.kit import commands, undo
-from pxr import Sdf
+from pxr import Sdf, Tf
 
 from .item_model import ItemBase, LayerItem
 
@@ -102,6 +103,8 @@ class LayerModel(_TreeModelBase[ItemBase]):
 
         self._layer_events = None
         self._stage_events = None
+        self._root_layer_listener = None
+        self._saved_lock_and_muteness = None
 
         self._context_name = context_name
         self._context = usd.get_context(self._context_name)
@@ -139,6 +142,8 @@ class LayerModel(_TreeModelBase[ItemBase]):
                 "_ignore_refresh": None,
                 "_layer_events": None,
                 "_stage_events": None,
+                "_root_layer_listener": None,
+                "_saved_lock_and_muteness": None,
                 "_context_name": None,
                 "_context": None,
                 "_layer_creation_validation_fn": None,
@@ -230,13 +235,13 @@ class LayerModel(_TreeModelBase[ItemBase]):
                     observer_name="omni.flux.layer_tree.usd.widget:LayerModel.__on_stage_events",
                 ),
             ]
-            self._context = usd.get_context(self._context_name)
-            self.stage = self._context.get_stage()
+            self.__update_stage()
 
             self.refresh()
         else:
             self._layer_events = None
             self._stage_events = None
+            self.__listen_to_root_layer(False)
 
     def create_layer(
         self,
@@ -477,15 +482,19 @@ class LayerModel(_TreeModelBase[ItemBase]):
 
     def set_mute_layer(self, layer: LayerItem, value: bool) -> None:
         """
+        Mute or unmute a layer in the stage and in the muteness the root layer saves.
+
         Args:
             layer: the layer to be muted or unmuted
             value: whether to mute or unmute the layer
         """
-        if layer.data.get("exclude_mute", True) or not layer.data.get("can_toggle_mute", False):
+        stage = self.stage
+        if not stage or layer.data.get("exclude_mute", True) or not layer.data.get("can_toggle_mute", False):
             return
 
-        # Quick return if the state is already the same
-        if self.is_layer_muted(layer) == value:
+        # The stage can already compose a layer that the root layer still saves as muted, so both must match.
+        layer_identifier = layer.data["layer"].identifier
+        if self.is_layer_muted(layer) == value and stage.IsLayerMuted(layer_identifier) == value:
             return
 
         # Make sure muteness is global to persist state
@@ -493,8 +502,8 @@ class LayerModel(_TreeModelBase[ItemBase]):
 
         # Set the muteness state
         commands.execute(
-            "SetLayerMutenessCommand",
-            layer_identifier=layer.data["layer"].identifier,
+            "SetFluxLayerMutenessCommand",
+            layer_identifier=layer_identifier,
             muted=value,
             usd_context=self._context_name,
         )
@@ -594,13 +603,14 @@ class LayerModel(_TreeModelBase[ItemBase]):
 
     def is_layer_locked(self, layer: LayerItem) -> bool:
         """
-        Get the lock state of a layer item
+        Get the lock state that the root layer saves for a layer item.
 
         Returns:
             True if the layer is locked, False otherwise
         """
-        layers_state = _layers.get_layers(self._context).get_layers_state()
-        return layers_state.is_layer_locked(layer.data["layer"].identifier)
+        # The lock that the root layer saves is the one the lock command writes. The layers state keeps a copy only
+        # for the layers the stage composed when it opened, so that copy misses the layers saved as muted.
+        return usd.is_layer_locked(self._context, layer.data["layer"].identifier)
 
     def is_layer_muted(self, layer: LayerItem) -> bool:
         """
@@ -876,10 +886,26 @@ class LayerModel(_TreeModelBase[ItemBase]):
         edit_target_layer_identifier: str,
         layers_state: _layers.LayersState,
     ) -> tuple[LayerItem, bool]:
+        """Build the item of a layer and of every sublayer below it.
+
+        Args:
+            layer: The layer to build the item of.
+            is_root: Whether the layer is the root layer of the stage.
+            parent_allows_child_rename: Whether the parent layer lets its sublayers be renamed.
+            excluded_layers: The layer identifiers each action is not allowed on.
+            dirty_layers: The identifiers of the layers with unsaved changes.
+            edit_target_layer_identifier: The identifier of the edit target layer.
+            layers_state: The layers state of the stage.
+
+        Returns:
+            The item of the layer, and whether the layer or one of its sublayers is the edit target.
+        """
         children = []
         child_authoring = False
-        is_locked = layers_state.is_layer_locked(layer.identifier)
-        is_savable = layers_state.is_layer_savable(layer.identifier)
+        # Read the lock the root layer saves, as `is_layer_locked` does, so a locked layer is not offered for saving
+        # when the layers state holds no copy of its lock. The root layer cannot be locked, as in the layers state.
+        is_locked = not is_root and usd.is_layer_locked(self._context, layer.identifier)
+        is_savable = layers_state.is_layer_savable(layer.identifier) and not is_locked
         allows_child_rename = is_savable or (is_root and not is_locked)
 
         for sub_layer in layer.subLayerPaths:
@@ -1066,6 +1092,43 @@ class LayerModel(_TreeModelBase[ItemBase]):
     def __update_stage(self):
         self._context = usd.get_context(self._context_name)
         self.stage = self._context.get_stage()
+        self.__listen_to_root_layer(self._stage_events is not None)
+
+    @staticmethod
+    def __get_saved_lock_and_muteness(root_layer: Sdf.Layer) -> tuple[dict, dict]:
+        omni_data = root_layer.customLayerData.get(_layers.LayerUtils.LAYER_OMNI_CUSTOM_KEY, {})
+        return (
+            dict(omni_data.get(_layers.LayerUtils.LAYER_LOCK_STATUS_CUSTOM_KEY, {})),
+            dict(omni_data.get(_layers.LayerUtils.LAYER_MUTENESS_CUSTOM_KEY, {})),
+        )
+
+    def __listen_to_root_layer(self, value: bool):
+        if self._root_layer_listener:
+            self._root_layer_listener.Revoke()
+        self._root_layer_listener = None
+        self._saved_lock_and_muteness = None
+        if not value or not self.stage:
+            return
+        # The layers state sends no lock or muteness event for a layer the stage did not compose when it opened, so
+        # undoing either would leave the row as it was. Both are read from the root layer, which reports the change.
+        root_layer = self.stage.GetRootLayer()
+        self._saved_lock_and_muteness = self.__get_saved_lock_and_muteness(root_layer)
+        self._root_layer_listener = Tf.Notice.Register(
+            Sdf.Notice.LayerInfoDidChange, self.__on_root_layer_info_changed, root_layer
+        )
+
+    def __on_root_layer_info_changed(self, notice: Sdf.Notice.LayerInfoDidChange, _sender: Sdf.Layer):
+        if notice.key() != "customLayerData" or not self.stage:
+            return
+        # Other features keep their own entries in the same custom data, the selection history on every selection
+        # change, so only a change of the saved lock or muteness refreshes the tree.
+        saved_lock_and_muteness = self.__get_saved_lock_and_muteness(self.stage.GetRootLayer())
+        if saved_lock_and_muteness == self._saved_lock_and_muteness:
+            return
+        self._saved_lock_and_muteness = saved_lock_and_muteness
+        # A refresh is scheduled on the event loop, which belongs to the main thread.
+        if threading.current_thread() is threading.main_thread():
+            self.refresh()
 
     def __on_stage_opened_event(self, _event):
         self.__update_stage()
@@ -1108,6 +1171,7 @@ class LayerModel(_TreeModelBase[ItemBase]):
         return _EventSubscription(self.__on_edit_target_changed, function)
 
     def destroy(self):
+        self.__listen_to_root_layer(False)
         if self.__refresh_task:
             self.__refresh_task.cancel()
             self.__refresh_task = None

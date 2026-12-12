@@ -72,6 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - REMIX-4495: Fixed light icons, particle icons, and light manipulators disappearing after the viewport is resized, for example by dragging the divider between the viewport and Stage Manager.
 - Revealed the working layer when returning to Editor by expanding its ancestors and scrolling it into view while preserving row selection and the Layers section state.
 - Kept the selected Layers row when the Layers section or Editor is reopened while a layer refresh is still in progress.
+- Fixed the Layers panel for layers that a project saves as muted: the padlock now shows and changes the lock that the project saves, the eye now shows the layer in the stage and saves it as visible, and both rows follow undo and redo.
 
 ### Removed
 

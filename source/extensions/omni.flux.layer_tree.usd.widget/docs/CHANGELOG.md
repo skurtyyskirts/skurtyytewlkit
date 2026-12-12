@@ -2,6 +2,14 @@
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [1.16.2]
+### Fixed
+- Read each layer's lock from the root layer, as the lock command writes it, so a layer the project saved as muted shows its real lock and can be unlocked.
+- Muted and unmuted layers with `SetFluxLayerMutenessCommand`, so showing a layer the project saved as muted also saves it as visible.
+- Stopped offering a locked layer for saving when the layers state holds no copy of its lock.
+- Refreshed the tree when the lock or muteness the root layer saves changes, so undoing or redoing a lock or a mute updates the row of a layer the project saved as muted.
+- Stopped a click on the eye of a row left over from a closed stage from raising an error.
+
 ## [1.16.1]
 ### Fixed
 - Kept row selection when a layer refresh starts before the previous refresh has restored it.

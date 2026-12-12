@@ -2,6 +2,10 @@
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [1.4.0]
+### Added
+- Added `SetFluxLayerMutenessCommand`, which mutes or unmutes a sublayer in the stage and in the muteness the root layer saves, including a layer the root layer saved as muted.
+
 ## [1.3.4]
 ### Changed
 - Updated extension metadata for Kit SDK 110 compatibility.

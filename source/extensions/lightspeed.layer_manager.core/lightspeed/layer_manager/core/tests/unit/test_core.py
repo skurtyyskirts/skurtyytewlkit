@@ -189,6 +189,24 @@ class TestLayerManagerCore(AsyncTestCase):
 
                     # Assert
                     self.assertEqual(stage.IsLayerMuted(sublayer_identifier), mute_layer)
+                    self.assertEqual(
+                        LayerUtils.get_layer_global_muteness(stage.GetRootLayer(), sublayer_identifier), mute_layer
+                    )
+
+    async def test_mute_layer_layer_saved_as_muted_should_unmute_stage_and_saved_muteness(self):
+        # Arrange
+        async with open_test_project("usd/full_project/full_project.usda", __name__) as project_url:
+            stage = self.context.get_stage()
+            child_identifier = (OmniUrl(project_url.parent_url) / "sublayer_child_01.usda").path
+            saved_as_muted = LayerUtils.get_layer_global_muteness(stage.GetRootLayer(), child_identifier)
+
+            # Act
+            self.layer_manager.mute_layer(child_identifier, False)
+
+            # Assert
+            self.assertTrue(saved_as_muted)
+            self.assertFalse(stage.IsLayerMuted(child_identifier))
+            self.assertFalse(LayerUtils.get_layer_global_muteness(stage.GetRootLayer(), child_identifier))
 
     async def test_lock_layer_should_lock_layer(self):
         # Arrange

@@ -47,7 +47,16 @@ This class inherits from `ui.AbstractItemModel` and can be used directly as it i
 The `ui.TreeView` uses the model class to populate the tree. The class holds all the items of type `ItemBase` mentioned
 in the "Item class" section.
 
-The model class listens to Layer events and will refresh the widget whenever a change occurs.
+The model class listens to Layer events and will refresh the widget whenever a change occurs. It also listens to the
+root layer's custom data, where the lock and the saved muteness are stored, because the Kit layers state sends no lock
+or muteness event for a layer it does not track. That keeps the rows right after an undo or a redo. Other features
+store their own entries in the same custom data, so the model refreshes only when the saved lock or muteness changes.
+
+The Kit layers state tracks only the layers the stage composed when it opened, which leaves out every layer a project
+saved as muted. For such a layer it reports no lock, and it does not copy a muteness change into the muteness the root
+layer saves. The model therefore reads each layer's lock from the root layer with `omni.usd.is_layer_locked`, and mutes
+or unmutes layers with `SetFluxLayerMutenessCommand`, which writes both the stage muteness and the saved muteness. The
+root layer is never shown as locked.
 
 ### Delegate class
 

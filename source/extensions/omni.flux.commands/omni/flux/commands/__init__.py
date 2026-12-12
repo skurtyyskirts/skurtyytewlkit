@@ -20,6 +20,7 @@ from .custom_commands import (
     CreateOrInsertSublayerCommand,
     RemoveOverrideCommand,
     SetDefaultPrimCommand,
+    SetFluxLayerMutenessCommand,
     SetFluxXFormPrimCommand,
     SetVisibilitySelectedPrimsCommand,
 )
@@ -29,6 +30,7 @@ __all__ = [
     "CreateOrInsertSublayerCommand",
     "RemoveOverrideCommand",
     "SetDefaultPrimCommand",
+    "SetFluxLayerMutenessCommand",
     "SetFluxXFormPrimCommand",
     "SetVisibilitySelectedPrimsCommand",
 ]

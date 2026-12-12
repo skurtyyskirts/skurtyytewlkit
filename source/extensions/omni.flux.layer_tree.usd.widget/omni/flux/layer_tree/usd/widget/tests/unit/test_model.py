@@ -529,7 +529,6 @@ class TestModel(omni.kit.test.AsyncTestCase):
 
         model = LayerModel()
         layers_state = Mock()
-        layers_state.is_layer_locked.side_effect = lambda identifier: identifier == parent_layer.identifier
         layers_state.is_layer_savable.side_effect = lambda identifier: identifier != parent_layer.identifier
         layers_state.is_layer_globally_muted.return_value = False
         with (
@@ -539,6 +538,11 @@ class TestModel(omni.kit.test.AsyncTestCase):
                 side_effect=lambda parent, _path: parent_layer if parent is root_layer else layer0,
             ),
             patch.object(LayerUtils, "get_custom_layer_name", side_effect=lambda layer: layer.identifier),
+            patch.object(
+                omni.usd,
+                "is_layer_locked",
+                side_effect=lambda _context, identifier: identifier == parent_layer.identifier,
+            ),
         ):
             root_item, _ = model._create_layer_items(
                 root_layer,
@@ -715,6 +719,121 @@ class TestModel(omni.kit.test.AsyncTestCase):
 
     async def test_toggle_mute_layer_unmute(self):
         await self.__run_test_toggle_mute_layer(True)
+
+    async def test_set_mute_layer_stage_muteness_differs_from_saved_muteness_executes_command(self):
+        # Arrange
+        layer0 = Sdf.Layer.CreateNew(str(Path(self.temp_dir.name) / "layer0.usda"))
+        self.stage.GetRootLayer().subLayerPaths.append(layer0.identifier)
+        self.stage.MuteLayer(layer0.identifier)
+        layer0_item = LayerItem(
+            "layer0", data={"layer": layer0, "visible": True, "exclude_mute": False, "can_toggle_mute": True}
+        )
+        model = LayerModel()
+
+        with (
+            patch.object(commands, "execute") as execute_mock,
+            patch.object(LayerModel, "is_layer_muted", return_value=False),
+        ):
+            # Act
+            model.set_mute_layer(layer0_item, False)
+
+        # Assert
+        execute_mock.assert_called_once_with(
+            "SetFluxLayerMutenessCommand", layer_identifier=layer0.identifier, muted=False, usd_context=""
+        )
+
+    async def test_set_mute_layer_closed_stage_executes_no_command(self):
+        # Arrange
+        layer0 = Sdf.Layer.CreateAnonymous()
+        layer0_item = LayerItem(
+            "layer0", data={"layer": layer0, "visible": True, "exclude_mute": False, "can_toggle_mute": True}
+        )
+        model = LayerModel()
+        model.stage = None
+
+        with patch.object(commands, "execute") as execute_mock:
+            # Act
+            model.set_mute_layer(layer0_item, True)
+
+        # Assert
+        self.assertEqual(0, execute_mock.call_count)
+
+    async def test_enable_listeners_saved_lock_changes_in_root_layer_refreshes(self):
+        # Arrange
+        root_layer = self.stage.GetRootLayer()
+        layer0 = Sdf.Layer.CreateNew(str(Path(self.temp_dir.name) / "layer0.usda"))
+        root_layer.subLayerPaths.append(layer0.identifier)
+        model = LayerModel()
+        model.enable_listeners(True)
+        self.addCleanup(model.enable_listeners, False)
+
+        with patch.object(model, "refresh") as refresh_mock:
+            # Act
+            LayerUtils.set_layer_lock_status(root_layer, layer0.identifier, True)
+
+        # Assert
+        self.assertEqual(1, refresh_mock.call_count)
+
+    async def test_enable_listeners_unrelated_custom_data_changes_in_root_layer_does_not_refresh(self):
+        # Arrange
+        root_layer = self.stage.GetRootLayer()
+        custom_data = root_layer.customLayerData
+        custom_data["SelectionHistoryList"] = {"0": "/World/Mesh"}
+        model = LayerModel()
+        model.enable_listeners(True)
+        self.addCleanup(model.enable_listeners, False)
+
+        with patch.object(model, "refresh") as refresh_mock:
+            # Act
+            root_layer.customLayerData = custom_data
+
+        # Assert
+        self.assertEqual(0, refresh_mock.call_count)
+
+    async def test_create_layer_items_layer_locked_in_root_layer_is_locked_and_not_savable(self):
+        # Arrange
+        root_layer = self.stage.GetRootLayer()
+        layer0 = Sdf.Layer.CreateNew(str(Path(self.temp_dir.name) / "layer0.usda"))
+        root_layer.subLayerPaths.append(layer0.identifier)
+        LayerUtils.set_layer_lock_status(root_layer, layer0.identifier, True)
+        layers_state = Mock()
+        layers_state.is_layer_locked.return_value = False
+        layers_state.is_layer_savable.return_value = True
+        layers_state.is_layer_globally_muted.return_value = False
+        model = LayerModel()
+
+        # Act
+        root_item, _ = model._create_layer_items(
+            root_layer, True, True, model._get_excluded_layers(), set(), "", layers_state
+        )
+
+        # Assert
+        layer0_item = root_item.children[0]
+        self.assertTrue(layer0_item.data["locked"])
+        self.assertFalse(layer0_item.data["savable"])
+        self.assertFalse(root_item.data["locked"])
+        self.assertTrue(root_item.data["savable"])
+
+    async def test_create_layer_items_root_layer_with_saved_lock_is_not_locked(self):
+        # Arrange
+        root_layer = self.stage.GetRootLayer()
+        custom_data = root_layer.customLayerData
+        custom_data["omni_layer"] = {"locked": {root_layer.identifier: True}}
+        root_layer.customLayerData = custom_data
+        self.assertTrue(omni.usd.is_layer_locked(omni.usd.get_context(), root_layer.identifier))
+        layers_state = Mock()
+        layers_state.is_layer_savable.return_value = True
+        layers_state.is_layer_globally_muted.return_value = False
+        model = LayerModel()
+
+        # Act
+        root_item, _ = model._create_layer_items(
+            root_layer, True, True, model._get_excluded_layers(), set(), "", layers_state
+        )
+
+        # Assert
+        self.assertFalse(root_item.data["locked"])
+        self.assertTrue(root_item.data["savable"])
 
     async def test_move_sublayer_change_parent(self):
         # Arrange
@@ -1119,7 +1238,12 @@ class TestModel(omni.kit.test.AsyncTestCase):
             # Assert
             self.assertEqual(1, execute_mock.call_count)
             self.assertEqual(
-                call("SetLayerMutenessCommand", layer_identifier=layer0.identifier, muted=not is_muted, usd_context=""),
+                call(
+                    "SetFluxLayerMutenessCommand",
+                    layer_identifier=layer0.identifier,
+                    muted=not is_muted,
+                    usd_context="",
+                ),
                 execute_mock.call_args,
             )
 

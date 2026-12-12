@@ -15,10 +15,14 @@
 * limitations under the License.
 """
 
+import tempfile
+from pathlib import Path
+
 import omni.kit.commands
 import omni.kit.test
 import omni.kit.undo
 import omni.usd
+from omni.kit.usd.layers import LayerUtils
 from pxr import Sdf, Usd, UsdGeom
 
 
@@ -282,3 +286,133 @@ class TestCustomCommands(omni.kit.test.AsyncTestCase):
         self.assertEqual(len(stack), 1)
         # Should be empty because we removed the override and prim
         self.assertEqual(len(stack2), 0)
+
+    async def test_set_flux_layer_muteness_command_do_mutes_stage_and_saved_muteness(self):
+        # Arrange
+        root_layer = self.stage.GetRootLayer()
+        sublayer = Sdf.Layer.CreateAnonymous()
+        root_layer.subLayerPaths.append(sublayer.identifier)
+
+        # Act
+        omni.kit.commands.execute("SetFluxLayerMutenessCommand", layer_identifier=sublayer.identifier, muted=True)
+
+        # Assert
+        self.assertTrue(self.stage.IsLayerMuted(sublayer.identifier))
+        self.assertTrue(LayerUtils.get_layer_global_muteness(root_layer, sublayer.identifier))
+
+    async def test_set_flux_layer_muteness_command_do_unmutes_layer_saved_as_muted_but_composed(self):
+        # Arrange
+        root_layer = self.stage.GetRootLayer()
+        sublayer = Sdf.Layer.CreateAnonymous()
+        root_layer.subLayerPaths.append(sublayer.identifier)
+        LayerUtils.set_layer_global_muteness(root_layer, sublayer.identifier, True)
+        self.assertFalse(self.stage.IsLayerMuted(sublayer.identifier))
+
+        # Act
+        omni.kit.commands.execute("SetFluxLayerMutenessCommand", layer_identifier=sublayer.identifier, muted=False)
+
+        # Assert
+        self.assertFalse(self.stage.IsLayerMuted(sublayer.identifier))
+        self.assertFalse(LayerUtils.get_layer_global_muteness(root_layer, sublayer.identifier))
+
+    async def test_set_flux_layer_muteness_command_do_mute_edit_target_moves_edit_target_to_root_layer(self):
+        # Arrange
+        root_layer = self.stage.GetRootLayer()
+        sublayer = Sdf.Layer.CreateAnonymous()
+        root_layer.subLayerPaths.append(sublayer.identifier)
+        self.stage.SetEditTarget(Usd.EditTarget(sublayer))
+
+        # Act
+        omni.kit.commands.execute("SetFluxLayerMutenessCommand", layer_identifier=sublayer.identifier, muted=True)
+
+        # Assert
+        self.assertEqual(root_layer, self.stage.GetEditTarget().GetLayer())
+
+    async def test_set_flux_layer_muteness_command_do_root_layer_changes_nothing(self):
+        # Arrange
+        root_layer = self.stage.GetRootLayer()
+
+        # Act
+        omni.kit.commands.execute("SetFluxLayerMutenessCommand", layer_identifier=root_layer.identifier, muted=True)
+
+        # Assert
+        self.assertFalse(self.stage.IsLayerMuted(root_layer.identifier))
+        self.assertFalse(LayerUtils.get_layer_global_muteness(root_layer, root_layer.identifier))
+
+    async def test_set_flux_layer_muteness_command_undo_restores_muteness_and_edit_target(self):
+        # Arrange
+        root_layer = self.stage.GetRootLayer()
+        sublayer = Sdf.Layer.CreateAnonymous()
+        root_layer.subLayerPaths.append(sublayer.identifier)
+        self.stage.SetEditTarget(Usd.EditTarget(sublayer))
+        omni.kit.commands.execute("SetFluxLayerMutenessCommand", layer_identifier=sublayer.identifier, muted=True)
+
+        # Act
+        omni.kit.undo.undo()
+
+        # Assert
+        self.assertFalse(self.stage.IsLayerMuted(sublayer.identifier))
+        self.assertFalse(LayerUtils.get_layer_global_muteness(root_layer, sublayer.identifier))
+        self.assertEqual(sublayer, self.stage.GetEditTarget().GetLayer())
+
+    async def test_set_flux_layer_muteness_command_do_windows_path_updates_saved_entry_of_layer(self):
+        # Arrange
+        with tempfile.TemporaryDirectory() as folder:
+            root_layer = self.stage.GetRootLayer()
+            sublayer = Sdf.Layer.CreateNew((Path(folder) / "sublayer.usda").as_posix())
+            root_layer.subLayerPaths.append(sublayer.identifier)
+            LayerUtils.set_layer_global_muteness(root_layer, sublayer.identifier, True)
+            self.stage.MuteLayer(sublayer.identifier)
+            windows_path = str(Path(sublayer.realPath))
+
+            # Act
+            omni.kit.commands.execute("SetFluxLayerMutenessCommand", layer_identifier=windows_path, muted=False)
+
+            # Assert
+            saved_muteness = root_layer.customLayerData["omni_layer"]["muteness"]
+            self.assertFalse(self.stage.IsLayerMuted(sublayer.identifier))
+            self.assertFalse(LayerUtils.get_layer_global_muteness(root_layer, sublayer.identifier))
+            self.assertEqual(1, len(saved_muteness))
+            del sublayer
+
+    async def test_set_flux_layer_muteness_command_do_unknown_layer_changes_nothing(self):
+        # Arrange
+        root_layer = self.stage.GetRootLayer()
+        missing_identifier = "C:/missing_folder/missing_layer.usda"
+
+        # Act
+        omni.kit.commands.execute("SetFluxLayerMutenessCommand", layer_identifier=missing_identifier, muted=True)
+
+        # Assert
+        self.assertFalse(self.stage.IsLayerMuted(missing_identifier))
+        self.assertFalse(LayerUtils.get_layer_global_muteness(root_layer, missing_identifier))
+
+    async def test_set_flux_layer_muteness_command_undo_restores_saved_muteness_that_differed_from_stage(self):
+        # Arrange
+        root_layer = self.stage.GetRootLayer()
+        sublayer = Sdf.Layer.CreateAnonymous()
+        root_layer.subLayerPaths.append(sublayer.identifier)
+        LayerUtils.set_layer_global_muteness(root_layer, sublayer.identifier, True)
+        omni.kit.commands.execute("SetFluxLayerMutenessCommand", layer_identifier=sublayer.identifier, muted=False)
+
+        # Act
+        omni.kit.undo.undo()
+
+        # Assert
+        self.assertFalse(self.stage.IsLayerMuted(sublayer.identifier))
+        self.assertTrue(LayerUtils.get_layer_global_muteness(root_layer, sublayer.identifier))
+
+    async def test_set_flux_layer_muteness_command_redo_mutes_stage_and_saved_muteness_again(self):
+        # Arrange
+        root_layer = self.stage.GetRootLayer()
+        sublayer = Sdf.Layer.CreateAnonymous()
+        root_layer.subLayerPaths.append(sublayer.identifier)
+        omni.kit.commands.execute("SetFluxLayerMutenessCommand", layer_identifier=sublayer.identifier, muted=True)
+        omni.kit.undo.undo()
+
+        # Act
+        omni.kit.undo.redo()
+
+        # Assert
+        self.assertTrue(self.stage.IsLayerMuted(sublayer.identifier))
+        self.assertTrue(LayerUtils.get_layer_global_muteness(root_layer, sublayer.identifier))

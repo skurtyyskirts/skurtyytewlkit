@@ -21,5 +21,6 @@ This extension does not provide layer management UI.
 
 Layer tree, type-filtered, and immediate-sublayer queries report `muted` from the stage's explicit mute state.
 Muted layers remain discoverable. Muting a parent does not mark its children as explicitly muted.
+`mute_layer` changes the stage and the muteness the project saves, including for a layer the project saved as muted.
 Callers of the static `get_sublayers_with_data_models()` method should pass `context_name` to read the intended stage;
 omitting it uses the default context.

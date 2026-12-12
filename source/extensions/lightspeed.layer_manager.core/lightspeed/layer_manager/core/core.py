@@ -256,14 +256,14 @@ class LayerManagerCore:
 
     def mute_layer(self, layer_identifier: str | Path | OmniUrl, value: bool):
         """
-        Mute a layer in the current stage based on its identifier
+        Mute a layer in the current stage and in the muteness the project saves, based on its identifier
 
         Args:
             layer_identifier: The layer identifier of the layer to mute
             value: Whether the layer should be muted or unmuted
         """
         omni.kit.commands.execute(
-            "SetLayerMuteness",
+            "SetFluxLayerMutenessCommand",
             layer_identifier=str(layer_identifier),
             muted=value,
             usd_context=self.context_name,

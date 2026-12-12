@@ -21,6 +21,7 @@ from contextlib import suppress
 from pathlib import Path
 
 import omni.kit.commands
+import omni.kit.undo
 import omni.kit.usd.layers as layers
 import omni.ui as ui
 import omni.usd
@@ -391,6 +392,101 @@ class TestWidget(AsyncTestCase):
             "The layer did not unlock through the narrow panel",
         )
         self.assertFalse(layers_state.is_layer_locked(layer.identifier))
+
+    async def test_unlock_then_unmute_layer_saved_locked_and_muted_updates_project_and_stage(self):
+        """Unlock and show a layer that the saved project opens locked and muted."""
+        # Save a project with a working layer and a level layer that its root layer records as locked and muted, as
+        # a project does for a level that was hidden before the last save.
+        folder = Path(self.temp_dir.name)
+        working = Sdf.Layer.CreateNew((folder / "working.usda").as_posix())
+        level = Sdf.Layer.CreateNew((folder / "level.usda").as_posix())
+        project = Sdf.Layer.CreateNew((folder / "project.usda").as_posix())
+        project.subLayerPaths = ["./working.usda", "./level.usda"]
+        layers.LayerUtils.set_layer_lock_status(project, level.identifier, True)
+        layers.LayerUtils.set_layer_global_muteness(project, level.identifier, True)
+        working.Save()
+        level.Save()
+        project.Save()
+        working_identifier = working.identifier
+        level_identifier = level.identifier
+        project_path = project.realPath
+        del working, level, project
+
+        # Open the project the way the application does: the layer state exists before the stage opens and muteness
+        # is saved with the project, both before and after the open, so the level layer is left out of the composed
+        # stage. Editing the working layer expands the root row, which shows its sibling level row.
+        layers_state = layers.get_layers(self.context).get_layers_state()
+        layers_state.set_muteness_scope(True)
+        await self.context.open_stage_async(project_path)
+        layers_state.set_muteness_scope(True)
+        stage = self.context.get_stage()
+        self.assertTrue(stage.IsLayerMuted(level_identifier))
+        stage.SetEditTarget(Usd.EditTarget(Sdf.Layer.FindOrOpen(working_identifier)))
+        window, widget = await self.__setup_widget_with_tree()
+
+        def row_buttons(name: str):
+            """Return the row buttons that show the named icon, once the tree has finished refreshing them."""
+            if not widget._refresh_task or not widget._refresh_task.done():
+                return []
+            buttons = ui_test.find_all(f"{window.title}//Frame/**/Image[*].name=='{name}'")
+            return [button for button in buttons if button.widget.computed_content_width > 0]
+
+        # Once the tree has loaded, the level row is the only one that offers to unlock and to show its layer.
+        await self.__wait_until(
+            lambda: len(row_buttons("EyeOff")) == 1 and len(row_buttons("Lock")) == 1,
+            "The locked and muted level layer did not show a closed padlock and a hidden eye",
+        )
+
+        # Click the padlock: the project records the layer as unlocked and both rows offer to lock their layer.
+        await row_buttons("Lock")[0].click()
+        await self.__wait_until(
+            lambda: (
+                not omni.usd.is_layer_locked(self.context, level_identifier)
+                and len(row_buttons("Unlock")) == 2
+                and len(row_buttons("EyeOff")) == 1
+            ),
+            "Clicking the padlock did not unlock the level layer",
+        )
+
+        # Click the hidden eye: the stage composes the layer, the project saves it as visible, and the row shows it
+        # and offers it as an edit target.
+        await row_buttons("EyeOff")[0].click()
+        await self.__wait_until(
+            lambda: (
+                not stage.IsLayerMuted(level_identifier)
+                and not layers.LayerUtils.get_layer_global_muteness(stage.GetRootLayer(), level_identifier)
+                and len(row_buttons("Eye")) == 1
+                and len(row_buttons("Layer")) == 2
+            ),
+            "Clicking the hidden eye did not show the level layer in the stage, the project and the row",
+        )
+
+        # Click the level row's edit target icon, the lowest one on screen: edits now go to the level layer, so the
+        # layer is usable and not only drawn as unlocked and visible.
+        await max(row_buttons("Layer"), key=lambda button: button.widget.screen_position_y).click()
+        await self.__wait_until(
+            lambda: (
+                stage.GetEditTarget().GetLayer().identifier == level_identifier
+                and len(row_buttons("LayerActive")) == 1
+                and len(row_buttons("Layer")) == 2
+            ),
+            "Clicking the edit target icon did not make the level layer the edit target",
+        )
+
+        # Undo the three clicks with the call that Edit > Undo makes: the working layer takes the edits again, then
+        # the level row shows its hidden eye, then its closed padlock. The layers state sends no event for a layer it
+        # does not track, so the rows have to follow what the project records.
+        omni.kit.undo.undo()
+        omni.kit.undo.undo()
+        await self.__wait_until(
+            lambda: stage.IsLayerMuted(level_identifier) and len(row_buttons("EyeOff")) == 1,
+            "Undoing the hidden eye click did not hide the level layer and show its hidden eye again",
+        )
+        omni.kit.undo.undo()
+        await self.__wait_until(
+            lambda: omni.usd.is_layer_locked(self.context, level_identifier) and len(row_buttons("Lock")) == 1,
+            "Undoing the padlock click did not lock the level layer and show its closed padlock again",
+        )
 
     async def test_initial_expansion_with_deep_edit_target(self):
         """Test that layers expand to show a deeply nested edit target."""

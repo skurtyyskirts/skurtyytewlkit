@@ -20,6 +20,7 @@ __all__ = [
     "CreateOrInsertSublayerCommand",
     "RemoveOverrideCommand",
     "SetDefaultPrimCommand",
+    "SetFluxLayerMutenessCommand",
     "SetFluxXFormPrimCommand",
     "SetVisibilitySelectedPrimsCommand",
 ]
@@ -34,7 +35,7 @@ import omni.usd
 from omni.kit.usd.layers import LayerUtils
 from omni.kit.usd_undo import UsdEditTargetUndo
 from omni.usd.commands import remove_prim_spec
-from pxr import Sdf, Usd, UsdGeom
+from pxr import Sdf, Tf, Usd, UsdGeom
 
 
 class AttributeDef(TypedDict):
@@ -525,6 +526,90 @@ class CreateOrInsertSublayerCommand(omni.kit.commands.Command):
         if stage.HasLocalLayer(edit_target_layer):
             edit_target = stage.GetEditTargetForLocalLayer(edit_target_layer)
             stage.SetEditTarget(edit_target)
+
+
+class SetFluxLayerMutenessCommand(omni.kit.commands.Command):
+    """Mute or unmute a sublayer in the stage and in the muteness the root layer saves.
+
+    The saved muteness is written whatever the muteness scope of the layers state is.
+    """
+
+    def __init__(self, layer_identifier: str, muted: bool, usd_context: str | omni.usd.UsdContext = ""):
+        """
+        Args:
+            layer_identifier (str): The identifier of the sublayer to mute or unmute.
+            muted (bool): Whether the sublayer should be muted.
+            usd_context (str | omni.usd.UsdContext): Usd context name or instance. It uses default context if it's
+                                                     empty.
+        """
+        if isinstance(usd_context, omni.usd.UsdContext):
+            self._usd_context = usd_context
+        else:
+            self._usd_context = omni.usd.get_context(usd_context or "")
+        self._layer_identifier = layer_identifier
+        self._muted = muted
+        self._resolved_layer_identifier = None
+        self._previous_stage_muteness = None
+        self._previous_saved_muteness = None
+        self._previous_edit_target_identifier = None
+
+    def __find_layer(self) -> Sdf.Layer | None:
+        try:
+            return Sdf.Layer.FindOrOpen(self._layer_identifier)
+        except Tf.ErrorException:
+            return None
+
+    def __set_muteness(self, stage: Usd.Stage, stage_muted: bool, saved_muted: bool):
+        if stage_muted:
+            stage.MuteLayer(self._resolved_layer_identifier)
+        else:
+            stage.UnmuteLayer(self._resolved_layer_identifier)
+        # Kit copies a stage muteness change to the saved muteness only for the layers it listed when the stage
+        # opened, which leaves out every layer the root layer saved as muted.
+        LayerUtils.set_layer_global_muteness(stage.GetRootLayer(), self._resolved_layer_identifier, saved_muted)
+
+    def do(self):
+        """Set the muteness and keep the state that `undo` restores.
+
+        Returns:
+            Whether the muteness was set.
+        """
+        stage = self._usd_context.get_stage()
+        if not stage:
+            return False
+
+        # The saved muteness is matched on the identifier the layer reports. A caller may write the same file
+        # another way, as the service does with Windows paths, so every step below uses the layer's own identifier.
+        layer = self.__find_layer()
+        if not layer:
+            return False
+        self._resolved_layer_identifier = layer.identifier
+
+        root_layer = stage.GetRootLayer()
+        if self._resolved_layer_identifier in (root_layer.identifier, stage.GetSessionLayer().identifier):
+            return False
+
+        self._previous_stage_muteness = stage.IsLayerMuted(self._resolved_layer_identifier)
+        self._previous_saved_muteness = LayerUtils.get_layer_global_muteness(
+            root_layer, self._resolved_layer_identifier
+        )
+        self._previous_edit_target_identifier = LayerUtils.get_edit_target(stage)
+
+        self.__set_muteness(stage, self._muted, self._muted)
+        if self._muted and self._previous_edit_target_identifier == self._resolved_layer_identifier:
+            stage.SetEditTarget(stage.GetEditTargetForLocalLayer(root_layer))
+        return True
+
+    def undo(self):
+        """Restore the stage muteness, the saved muteness and the edit target that `do` found."""
+        stage = self._usd_context.get_stage()
+        if not stage or self._previous_stage_muteness is None:
+            return
+
+        self.__set_muteness(stage, self._previous_stage_muteness, self._previous_saved_muteness)
+        edit_target_layer = Sdf.Find(self._previous_edit_target_identifier)
+        if edit_target_layer and stage.HasLocalLayer(edit_target_layer):
+            stage.SetEditTarget(stage.GetEditTargetForLocalLayer(edit_target_layer))
 
 
 omni.kit.commands.register_all_commands_in_module(__name__)
