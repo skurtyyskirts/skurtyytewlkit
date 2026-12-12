@@ -32,6 +32,14 @@ from .constants import PRESETS_DIR_SETTING, PRESETS_SUBDIRECTORY
 from .settings import ScatterBrushSettings
 
 _INVALID_NAME_CHARACTERS = frozenset('<>:"/\\|?*')
+# Device names Windows reserves in any case, even followed by an extension, so ``con.json`` or ``con.backup.json``
+# cannot be a preset file there.
+_RESERVED_DEVICE_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"} | {f"COM{index}" for index in range(1, 10)} | {f"LPT{index}" for index in range(1, 10)}
+)
+# Longest preset name accepted: a longer one leaves little of the 260 characters a Windows path may hold for the
+# presets directory the file sits in.
+_MAX_NAME_LENGTH = 200
 
 
 def get_default_presets_directory() -> Path:
@@ -54,8 +62,12 @@ def _validate_preset_name(name: str) -> str:
     cleaned = name.strip()
     if not cleaned:
         raise ValueError("Preset name cannot be empty")
+    if len(cleaned) > _MAX_NAME_LENGTH:
+        raise ValueError(f"Preset name cannot be longer than {_MAX_NAME_LENGTH} characters")
     if cleaned.endswith("."):
         raise ValueError(f"Preset name '{cleaned}' cannot end with a period")
+    if cleaned.split(".", 1)[0].rstrip().upper() in _RESERVED_DEVICE_NAMES:
+        raise ValueError(f"Preset name '{cleaned}' is reserved by Windows for a device")
     invalid_characters = sorted(
         {character for character in cleaned if character in _INVALID_NAME_CHARACTERS or ord(character) < 32}
     )
@@ -69,8 +81,9 @@ class PresetStore:
     """Named brush presets stored as one JSON file per preset inside a directory.
 
     The directory is created lazily on the first save. Preset names are used verbatim as file stems, so names that
-    are empty, end with a period, or contain path separators or other characters that are invalid in file names are
-    rejected with ``ValueError``. The name recorded inside a file is always derived from the file name on load.
+    are empty, too long, end with a period, are reserved by Windows for a device, or contain path separators or other
+    characters that are invalid in file names are rejected with ``ValueError``. The name recorded inside a file is
+    always derived from the file name on load.
     """
 
     def __init__(self, directory: Path):
@@ -138,6 +151,9 @@ class PresetStore:
     def save(self, name: str, settings: ScatterBrushSettings) -> Path:
         """Write the settings to ``<name>.json`` with ``preset_name`` set to the name and return the file path.
 
+        The file is written next to its destination first and then moved over it, so a write that fails part way
+        leaves the preset that was there intact.
+
         Raises:
             ValueError: If the name is not a valid preset name.
             OSError: If the file cannot be written.
@@ -146,7 +162,14 @@ class PresetStore:
         data = settings.to_json_dict()
         data["preset_name"] = path.stem
         self._directory.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        # Not named *.json, so a temporary file left by a crash is never listed as a preset.
+        temporary = path.with_name(f"{path.name}.tmp")
+        try:
+            temporary.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            temporary.replace(path)
+        except OSError:
+            temporary.unlink(missing_ok=True)
+            raise
         return path
 
     def rename(self, old: str, new: str) -> None:

@@ -1174,6 +1174,82 @@ class TestScatterBrushController(omni.kit.test.AsyncTestCase):
         self.assertFalse(changed)
         resolve.assert_not_called()
 
+    async def test_ensure_asset_textures_with_an_unresolvable_asset_reports_no_change(self):
+        # Arrange - every stroke asks, and a change is persisted and broadcast to the window and the live edit
+        with mock.patch.object(controller_module, "resolve_asset_texture_set", return_value=None):
+            self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+        callback = self._subscribe(self.controller.subscribe_assets_changed)
+
+        with mock.patch.object(controller_module, "resolve_asset_texture_set", return_value=None):
+            # Act
+            changed = self.controller.ensure_asset_textures()
+
+        # Assert
+        self.assertFalse(changed)
+        callback.assert_not_called()
+
+    async def test_ensure_asset_textures_does_not_resolve_an_unchanged_failure_again(self):
+        # Arrange
+        with mock.patch.object(controller_module, "resolve_asset_texture_set", return_value=None):
+            self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+            self.controller.ensure_asset_textures()
+
+        with mock.patch.object(controller_module, "resolve_asset_texture_set") as resolve:
+            # Act
+            self.controller.ensure_asset_textures()
+
+        # Assert
+        resolve.assert_not_called()
+
+    async def test_ensure_asset_textures_resolves_a_failed_asset_again_once_it_was_re_ingested(self):
+        # Arrange
+        with mock.patch.object(controller_module, "resolve_asset_texture_set", return_value=None):
+            self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+            self.controller.ensure_asset_textures()
+        texture_set = ScatterTextureSet(source_hash="new")
+
+        with (
+            mock.patch.object(controller_module, "asset_source_hash", return_value="new"),
+            mock.patch.object(controller_module, "resolve_asset_texture_set", return_value=texture_set),
+        ):
+            # Act
+            changed = self.controller.ensure_asset_textures()
+
+        # Assert
+        self.assertTrue(changed)
+        self.assertEqual(self.controller.assets[0].textures, texture_set)
+
+    async def test_ensure_asset_measurements_does_not_measure_an_unchanged_failure_again(self):
+        # Arrange - measuring opens the whole asset, and every stroke asks
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+        with mock.patch.object(controller_module, "read_asset_natural_extent", return_value=(0.0, 0.0, 0.0)):
+            self.controller.ensure_asset_measurements()
+
+        with mock.patch.object(controller_module, "read_asset_natural_extent") as read_size:
+            # Act
+            self.controller.ensure_asset_measurements()
+
+        # Assert
+        read_size.assert_not_called()
+
+    async def test_ensure_asset_measurements_measures_a_failed_asset_again_once_it_was_re_ingested(self):
+        # Arrange
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+        with mock.patch.object(controller_module, "read_asset_natural_extent", return_value=(0.0, 0.0, 0.0)):
+            self.controller.ensure_asset_measurements()
+
+        with (
+            mock.patch.object(controller_module, "asset_source_hash", return_value="new"),
+            mock.patch.object(controller_module, "read_asset_meters_per_unit", return_value=1.0),
+            mock.patch.object(controller_module, "read_asset_natural_extent", return_value=(4.0, 5.0, 6.0)),
+        ):
+            # Act
+            changed = self.controller.ensure_asset_measurements()
+
+        # Assert
+        self.assertTrue(changed)
+        self.assertEqual(self.controller.assets[0].natural_extent, (4.0, 5.0, 6.0))
+
     async def test_set_asset_texture_source_re_resolves_with_the_picked_texture(self):
         # Arrange
         self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)

@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 - Showed the viewport in the scatter brush E2E setup, since the viewport now starts its renderer only once shown.
+- The scatter move gizmo now commits a drag that is still open when it hides, for example when the brush is armed, or when a drag begins again without having ended, so the live edit and the USD notice interaction are never left open for the rest of the session; cancelling with no drag open leaves the turn readout alone; and while a drag or a live edit is open it no longer reads every placement to find the pivot at each step, moving to the patch once the edit ends.
 
 ## [1.8.8]
 ### Changed
