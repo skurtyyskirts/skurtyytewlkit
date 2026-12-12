@@ -62,10 +62,6 @@ _MIN_SETTLE_DISTANCE = 100.0
 # the aim is kept rather than settled away.
 _TURN_EPSILON = 1e-6
 _TRANSLATE_OP = "xformOp:translate"
-# An explicit identity. A default-constructed ``Gf.Rotation`` leaves its angle uninitialized rather than standing
-# for no rotation, so using one as no rotation turns a placement by whatever happened to be in that memory:
-# nearly always nothing, occasionally a wild angle that tips a patch over on a drag meant only to slide it.
-_NO_ROTATION = Gf.Rotation(Gf.Vec3d.XAxis(), 0.0)
 # Relative slack on how far a slid placement looks for the surface, for the rounding between where a surface was
 # recorded and where it is projected again.
 _REACH_SLACK = 1e-6
@@ -211,14 +207,16 @@ class _PreparedEntry:
 class PreparedMove:
     """A patch read once, so every step of a drag is measured from the same start without reading it back."""
 
-    def __init__(self, entries: list[_PreparedEntry], foreign_layer: int):
+    def __init__(self, entries: list[_PreparedEntry], foreign_layer: int, up: Gf.Vec3d):
         """
         Args:
             entries: The prepared placements, per prototype.
             foreign_layer: Placements of the scope the layer authors no transform for.
+            up: Unit vector of the stage up axis, which a conforming slide stands a placement up from.
         """
         self._entries = entries
         self._foreign_layer = foreign_layer
+        self._up = up
 
     @property
     def start(self) -> list[PlacementTransform]:
@@ -275,6 +273,7 @@ class PreparedMove:
                         parent_delta,
                         turning,
                         conform,
+                        self._up,
                         outcome,
                     )
                 )
@@ -296,6 +295,7 @@ def prepare_move(stage: Usd.Stage, layer: Sdf.Layer, scope: ReapplyScope, cache:
     """
     entries: list[_PreparedEntry] = []
     foreign_layer = 0
+    up = up_axis_vector(stage_up_axis(stage))
     for entry in scope.entries:
         target = build_prototype_target(stage, entry.prototype_root)
         if target is None:
@@ -316,7 +316,7 @@ def prepare_move(stage: Usd.Stage, layer: Sdf.Layer, scope: ReapplyScope, cache:
             recovered = origin is None
             on_surface = True
             if origin is None:
-                origin, on_surface = _origin_under(current, target, cache, reach, up_axis_vector(stage_up_axis(stage)))
+                origin, on_surface = _origin_under(current, target, cache, reach, up)
             placements.append(
                 _PreparedPlacement(
                     current=current,
@@ -327,7 +327,7 @@ def prepare_move(stage: Usd.Stage, layer: Sdf.Layer, scope: ReapplyScope, cache:
                 )
             )
         entries.append(_PreparedEntry(target=target, placements=placements, reach=reach))
-    return PreparedMove(entries, foreign_layer)
+    return PreparedMove(entries, foreign_layer, up)
 
 
 def _settle_entry(
@@ -338,6 +338,11 @@ def _settle_entry(
     The query only reaches as far as the slide carried a placement: a placement stood on the mesh before the slide,
     so the nearest surface is never farther away than that, and limiting the reach to it finds exactly the point a
     search of the whole mesh would. A placement whose surface was never on the mesh gets the whole mesh's reach.
+
+    Each normal is kept on the side of the surface the placement already stood on. A capture is often wound the other
+    way round, so the normal the mesh reports can point into the ground, and taken as it is a conforming slide would
+    turn the placement over onto its head. The side it recorded is the one painting chose, from the camera or the
+    stage up axis, which the mesh's winding cannot say.
 
     Returns:
         Per placement, the ``(position, normal)`` it settles on in parent space, or None when the mesh is out of
@@ -362,7 +367,7 @@ def _settle_entry(
         target.mesh_path, np.asarray(world_points, dtype=np.float64), reach
     )
     surfaces: list[tuple[Gf.Vec3d, Gf.Vec3d] | None] = []
-    for position, normal, is_valid in zip(positions, normals, valid):
+    for placement, position, normal, is_valid in zip(entry.placements, positions, normals, valid):
         if not is_valid:
             surfaces.append(None)
             continue
@@ -371,7 +376,8 @@ def _settle_entry(
             Gf.Vec3d(float(normal[0]), float(normal[1]), float(normal[2])),
             target.parent_world,
         )
-        surfaces.append((origin.position, origin.normal))
+        facing = origin.normal if Gf.Dot(origin.normal, placement.origin.normal) >= 0.0 else -origin.normal
+        surfaces.append((origin.position, facing))
     return surfaces
 
 
@@ -382,12 +388,17 @@ def _move_placement(
     parent_delta: Gf.Matrix4d,
     turning: bool,
     conform: bool,
+    up: Gf.Vec3d,
     outcome: MoveOutcome,
 ) -> PlacementTransform:
     """Return one placement as the drag leaves it, recording on ``outcome`` what happened to it.
 
     A turn leaves the placement standing exactly where it is and only changes the way it points. A slide moves it,
     re-plants it on the surface it lands on, and turns it onto that surface when ``conform`` is set.
+
+    The surface, heading and turn recorded alongside are what a later recompose builds the placement from. Each is
+    recorded so that, for a placement the brush composed, a recompose at the settings it was painted with gives back
+    the rotation the drag left.
     """
     current = placement.current
     origin = placement.origin
@@ -399,25 +410,47 @@ def _move_placement(
     # The offset a placement stands at above its surface, carried along as it is rather than recomputed, because the
     # settings that produced it are not this function's business.
     offset = Gf.Vec3d(*current.translate) - origin.position
+    recorded = placement.recorded_turn
 
     if turning:
         # Aimed where it stands: nothing is projected, so a turn cannot lift a placement off the mesh or drop it on
         # a different part of it, and the surface it recorded is still the one underneath it. The placement turns
         # about that recorded point rather than about its own origin, so a blade pivots where it meets the ground.
-        position, normal, settle = origin.position, origin.normal, _NO_ROTATION
-    elif surface is None:
+        turn = Gf.Matrix4d().SetRotate(parent_rotation)
+        return PlacementTransform(
+            prim_path=current.prim_path,
+            translate=_triple(origin.position + turn.TransformDir(offset)),
+            rotate_xyz=_rotated_euler(current.rotate_xyz, turn),
+            scale=current.scale,
+            # The heading is left as it was recorded even though the placement turned. Align to stroke yaws a
+            # recomposed placement along it and then applies the recorded turn, which already holds this one, so a
+            # heading turned as well would turn the placement twice.
+            origin=origin.to_values(),
+            # Left exactly as it is: the yaw was only ever a turn about the up axis, and it keeps its old meaning so
+            # that scatter painted before turns were recorded composes to what it always did. This drag's turn goes to
+            # the whole-turn record, which a recompose applies on top of the composed placement.
+            yaw=None,
+            # Recorded so that a settings change recomposing the patch aims it the way the user left it, instead of
+            # standing every placement back up on its surface and throwing away everything but the yaw.
+            turn=turn_to_degrees(turn if recorded is None else recorded * turn),
+            brush_owned=current.brush_owned,
+        )
+
+    if surface is None:
         outcome.unsettled += 1
-        position, normal, settle = parent_delta.Transform(origin.position), origin.normal, _NO_ROTATION
+        position, normal = parent_delta.Transform(origin.position), origin.normal
     else:
         outcome.settled += 1
         position, normal = surface
-        # Turned onto the ground it landed on only when the brush conforms, so a patch of assets the brush was told
-        # to stand straight up is not tipped over by the surface it is slid across.
-        settle = Gf.Rotation(origin.normal, normal) if conform else _NO_ROTATION
+    # A slide adds no turn, so the recorded one is kept exactly. Zero for a placement that records none clears the
+    # turn a previous step of the same drag may have written.
+    kept_turn = (0.0, 0.0, 0.0) if recorded is None else current.turn
 
-    if not turning and (settle is _NO_ROTATION or normal == origin.normal):
-        # A slide over ground facing the way it faced where the placement started turns nothing, so the rotation and
-        # the recorded turn it already carries are kept exactly instead of being decomposed and composed again.
+    if not conform or normal == origin.normal:
+        # Turned onto the ground it landed on only when the brush conforms, so a patch of assets the brush was told to
+        # stand straight up is not tipped over by the surface it is slid across. Ground facing the way it faced where
+        # the placement started turns nothing either, so the rotation is kept exactly instead of being decomposed and
+        # composed again.
         return PlacementTransform(
             prim_path=current.prim_path,
             translate=_triple(position + offset),
@@ -425,28 +458,47 @@ def _move_placement(
             scale=current.scale,
             origin=ParentSpaceOrigin(position=position, normal=normal, heading=origin.heading).to_values(),
             yaw=None,
-            turn=(0.0, 0.0, 0.0) if placement.recorded_turn is None else current.turn,
+            turn=kept_turn,
             brush_owned=current.brush_owned,
         )
 
-    turn = Gf.Matrix4d().SetRotate(parent_rotation) * Gf.Matrix4d().SetRotate(settle)
-    heading = None if origin.heading is None else turn.TransformDir(origin.heading)
-    recorded = placement.recorded_turn
+    # A recompose stands a placement on its recorded surface and only then applies its recorded turn, so the settle
+    # swaps the old surface for the new one beneath that turn, and the turn itself stays as recorded. The shortest arc
+    # from one normal to the other would tip the placement the same way but also twist it about the new normal
+    # whenever the two normals and the up axis do not lie in one plane.
+    settle = _standing_on(up, origin.normal).GetInverse() * _standing_on(up, normal)
+    beneath_turn = settle if recorded is None else recorded.GetInverse() * settle * recorded
     return PlacementTransform(
         prim_path=current.prim_path,
-        translate=_triple(position + turn.TransformDir(offset)),
-        rotate_xyz=_rotated_euler(current.rotate_xyz, turn),
+        # The offset and the heading were measured on the old surface and carry over onto the new one the same way.
+        translate=_triple(position + settle.TransformDir(offset)),
+        rotate_xyz=_rotated_euler(current.rotate_xyz, beneath_turn),
         scale=current.scale,
-        origin=ParentSpaceOrigin(position=position, normal=normal, heading=heading).to_values(),
-        # Left exactly as it is: the yaw was only ever a turn about the up axis, and it keeps its old meaning so that
-        # scatter painted before turns were recorded composes to what it always did. This drag's turn goes to the
-        # whole-turn record, which a recompose applies on top of the composed placement.
+        origin=ParentSpaceOrigin(
+            position=position,
+            normal=normal,
+            heading=None if origin.heading is None else settle.TransformDir(origin.heading),
+        ).to_values(),
         yaw=None,
-        # Recorded so that a settings change recomposing the patch aims it the way the user left it, instead of
-        # standing every placement back up on its surface and throwing away everything but the yaw.
-        turn=turn_to_degrees(turn if recorded is None else recorded * turn),
+        turn=kept_turn,
         brush_owned=current.brush_owned,
     )
+
+
+def _standing_on(up: Gf.Vec3d, normal: Gf.Vec3d) -> Gf.Matrix4d:
+    """Return the rotation that stands a placement on a surface facing ``normal``, as a conforming recompose does.
+
+    Built the way ``compose_parent_space_transform`` builds its conform rotation, from the stage up axis itself
+    rather than from world up as the parent sees it: a recompose only gives back what a slide left when the two agree.
+
+    Args:
+        up: Unit vector of the stage up axis.
+        normal: Surface normal in the space of the parent instance.
+
+    Returns:
+        The rotation as a matrix.
+    """
+    return Gf.Matrix4d().SetRotate(Gf.Rotation(up, normal))
 
 
 def _rotated_euler(rotate_xyz: Sequence[float], turn: Gf.Matrix4d) -> tuple[float, float, float]:
@@ -482,7 +534,7 @@ def _origin_under(
         ``(origin, on_surface)``, where ``on_surface`` is False for the fallback that is not on the mesh.
     """
     position = Gf.Vec3d(*current.translate)
-    settled = _surface_under(position, target, cache, reach)
+    settled = _surface_under(position, target, cache, reach, up_world)
     if settled is None:
         # A recorded normal is kept in the space of the parent instance, so world up is brought into it.
         fallback = to_parent_space_origin(target.parent_world.Transform(position), up_world, target.parent_world)
@@ -491,15 +543,31 @@ def _origin_under(
 
 
 def _surface_under(
-    position: Gf.Vec3d, target: ScatterTarget, cache: MeshSurfaceCache, reach: float
+    position: Gf.Vec3d, target: ScatterTarget, cache: MeshSurfaceCache, reach: float, up_world: Gf.Vec3d
 ) -> tuple[Gf.Vec3d, Gf.Vec3d] | None:
-    """Project a parent-space point onto the target's capture mesh; None when the mesh is out of reach."""
+    """Project a parent-space point onto the target's capture mesh, with the normal on the side facing up.
+
+    A capture is often wound the other way round, so the normal the mesh reports can point into the ground, and a
+    placement that recorded no surface has no side of its own to keep. It takes the side a flood paints, the one
+    facing the stage up axis.
+
+    Args:
+        position: Point to project, in the space of the parent instance.
+        target: Target the placement was painted on.
+        cache: Mesh cache used to project the point onto the capture mesh.
+        reach: How far from the point the surface is looked for.
+        up_world: Up axis of the stage, as a world direction.
+
+    Returns:
+        ``(position, normal)`` in parent space, or None when the mesh is out of reach.
+    """
     sample = cache.closest_point(target.mesh_path, target.parent_world.Transform(position), reach)
     if sample is None:
         return None
+    normal = Gf.Vec3d(*(float(value) for value in sample.normal))
     origin = to_parent_space_origin(
         Gf.Vec3d(*(float(value) for value in sample.position)),
-        Gf.Vec3d(*(float(value) for value in sample.normal)),
+        normal if Gf.Dot(normal, up_world) >= 0.0 else -normal,
         target.parent_world,
     )
     return origin.position, origin.normal

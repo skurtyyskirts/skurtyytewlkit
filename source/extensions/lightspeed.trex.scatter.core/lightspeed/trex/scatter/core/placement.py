@@ -72,8 +72,8 @@ from .constants import (
 )
 from .geometry import MeshSurfaceCache, SurfaceSample, area_weighted_triangle_samples
 from .sampling import (
+    AssetChooser,
     PaddingIndex,
-    choose_asset,
     compose_parent_space_transform,
     falloff_weight,
     placement_rng,
@@ -101,6 +101,8 @@ _TRANSFORM_PACK_FORMAT = "<3d6f"
 _ANGLE_COSINE_SLACK = 1e-12
 # Name of the field holding a prim spec's child prims, as ``Sdf.CopySpec`` hands it to its children callback.
 _PRIM_CHILDREN_FIELD = "primChildren"
+# Prim a placement template is authored at in its scratch layer.
+_TEMPLATE_PATH = Sdf.Path("/Placement")
 # Removing one child costs Sdf about 23 ns per sibling, and rebuilding a spec from the children it keeps costs about
 # 50 us per child kept (measured on USD 25.11). A spec is rebuilt once removing its children one by one would cost
 # several times that: (children removed x siblings) above this many per child kept. Rebuilding also makes the stage
@@ -616,11 +618,16 @@ def generate_flood(
     stage_meters_per_unit: float,
     layer: Sdf.Layer,
     max_count: int,
+    max_records: int | None = None,
 ) -> list[PlacementRecord]:
     """Generate placements covering the whole capture mesh of ``target``.
 
     The count is ``density`` per brush-disk area, scaled to the mesh area and capped by ``max_count``. Samples on a
     surface steeper than ``max_surface_angle`` from the stage up axis are dropped, as they are for a stamp.
+
+    ``max_count`` caps the samples drawn and ``max_records`` the placements made of them. A flood held back by a prim
+    limit draws more samples than it has room for, because padding and the surface angle reject some; without the
+    second cap it composed every one that survived and threw away all but the first few.
 
     Args:
         cache: Mesh cache providing the geometry of ``target.mesh_path``.
@@ -632,7 +639,9 @@ def generate_flood(
         stage_up: Up axis of the stage.
         stage_meters_per_unit: Meters per stage unit, used to convert each asset's own size into stage units.
         layer: Layer the placements will be authored in (used to relativize asset paths).
-        max_count: Hard cap on the number of generated placements.
+        max_count: Hard cap on the number of samples drawn, and so on the placements generated.
+        max_records: Placements to stop at, or None for every sample that survives. The samples are independent of
+            one another, so the first of them cover the surface as evenly as all of them would.
 
     Returns:
         The placement records, empty when the mesh has no surface or ``max_count`` is not positive.
@@ -660,6 +669,7 @@ def generate_flood(
         stage_up,
         stage_meters_per_unit,
         layer,
+        max_records,
     )
 
 
@@ -692,6 +702,7 @@ def author_placements(
     layer: Sdf.Layer,
     records: Sequence[PlacementRecord],
     materials: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    templates: dict[tuple[str, bool], Sdf.Layer] | None = None,
 ) -> list[str]:
     """Author the placement prims described by ``records`` into ``layer`` with pure Sdf edits.
 
@@ -707,12 +718,23 @@ def author_placements(
         records: Placements to author.
         materials: Relative asset path to the shader overrides to author, as built by
             ``lightspeed.trex.scatter.core.materials.build_materials_payload``.
+        templates: Placement templates to reuse and add to, for a caller that authors in many small calls with one
+            ``materials`` payload throughout, as a stroke does stamp by stamp. A stamp holds a placement or two of
+            each asset, so templates that lasted one call would be built for nearly every placement and cost more
+            than they save. None keeps them for this call alone. Never share one between two payloads: a template
+            carries the texture inputs of the payload it was built with.
 
     Returns:
         The paths of the prims that were created.
     """
     created: list[str] = []
     container_paths: dict[str, Sdf.Path] = {}
+    # One whole placement per asset, built once and copied for every other record of that asset. A placement is a
+    # prim, a reference, ten attributes and the overs of its texture inputs, and creating those one call at a time
+    # cost about 380 microseconds a placement, which was most of what a flood spent; a copy and the six values that
+    # differ cost half of it. Keyed by whether the record names a surface as well, since that is one more attribute.
+    if templates is None:
+        templates = {}
     with Sdf.ChangeBlock():
         for record in records:
             if not Sdf.Path.IsValidIdentifier(record.prim_name):
@@ -727,34 +749,70 @@ def author_placements(
             # every one of them, once per placement, which costs more than authoring the placement does.
             if layer.GetPrimAtPath(path) is not None:
                 continue
-            spec = Sdf.CreatePrimInLayer(layer, path)
-            spec.specifier = Sdf.SpecifierDef
-            spec.typeName = _XFORM_TYPE_NAME
-            spec.referenceList.prependedItems = [Sdf.Reference(assetPath=record.asset_rel_path)]
-            _set_attribute(spec, IS_REMIX_REF_ATTR, Sdf.ValueTypeNames.Bool, True, custom=True)
-            _set_attribute(spec, IS_REMIX_SCATTER_ATTR, Sdf.ValueTypeNames.Bool, True, custom=True)
-            _set_attribute(spec, SCATTER_ASSET_ATTR, Sdf.ValueTypeNames.String, record.asset_rel_path, custom=True)
-            _set_transform_ops(spec, record.translate, record.rotate_xyz, record.scale)
-            _set_attribute(
-                spec,
-                "xformOpOrder",
-                Sdf.ValueTypeNames.TokenArray,
-                Vt.TokenArray(list(_XFORM_OP_ORDER)),
-                variability=Sdf.VariabilityUniform,
+            records_surface = bool(record.origin)
+            template = templates.get((record.asset_rel_path, records_surface))
+            if template is None:
+                template = _placement_template(record, materials)
+                templates[record.asset_rel_path, records_surface] = template
+            Sdf.CopySpec(template, _TEMPLATE_PATH, layer, path)
+            attributes = layer.GetPrimAtPath(path).attributes
+            attributes["xformOp:translate"].default = Gf.Vec3d(*record.translate)
+            attributes["xformOp:rotateXYZ"].default = Gf.Vec3f(*record.rotate_xyz)
+            attributes["xformOp:scale"].default = Gf.Vec3f(*record.scale)
+            attributes[SCATTER_TRANSFORM_KEY_ATTR].default = transform_key(
+                record.translate, record.rotate_xyz, record.scale
             )
-            if record.origin:
-                _set_attribute(
-                    spec,
-                    SCATTER_ORIGIN_ATTR,
-                    Sdf.ValueTypeNames.DoubleArray,
-                    Vt.DoubleArray(list(record.origin)),
-                    custom=True,
-                )
-            _set_attribute(spec, SCATTER_KEY_ATTR, Sdf.ValueTypeNames.UInt64, record.key, custom=True)
-            if materials:
-                _author_material_overrides(layer, spec, materials.get(record.asset_rel_path))
-            created.append(str(spec.path))
+            if records_surface:
+                attributes[SCATTER_ORIGIN_ATTR].default = Vt.DoubleArray(list(record.origin))
+            attributes[SCATTER_KEY_ATTR].default = record.key
+            created.append(str(path))
     return created
+
+
+def _placement_template(
+    record: PlacementRecord, materials: Mapping[str, Sequence[Mapping[str, Any]]] | None
+) -> Sdf.Layer:
+    """Return a scratch layer holding one whole placement of a record's asset, at ``_TEMPLATE_PATH``.
+
+    Everything about a placement that depends on its asset alone is authored here: the reference, the markers, the
+    op order and the overs carrying the texture inputs. The values that belong to one placement are authored too,
+    from this record, so that every attribute a copy needs exists; the caller writes each copy's own over them.
+
+    Args:
+        record: Record whose asset the template is for, and whose values fill it.
+        materials: Relative asset path to the shader overrides to author, as ``author_placements`` takes it.
+
+    Returns:
+        The scratch layer.
+    """
+    template = Sdf.Layer.CreateAnonymous("scatter_placement")
+    spec = Sdf.CreatePrimInLayer(template, _TEMPLATE_PATH)
+    spec.specifier = Sdf.SpecifierDef
+    spec.typeName = _XFORM_TYPE_NAME
+    spec.referenceList.prependedItems = [Sdf.Reference(assetPath=record.asset_rel_path)]
+    _set_attribute(spec, IS_REMIX_REF_ATTR, Sdf.ValueTypeNames.Bool, True, custom=True)
+    _set_attribute(spec, IS_REMIX_SCATTER_ATTR, Sdf.ValueTypeNames.Bool, True, custom=True)
+    _set_attribute(spec, SCATTER_ASSET_ATTR, Sdf.ValueTypeNames.String, record.asset_rel_path, custom=True)
+    _set_transform_ops(spec, record.translate, record.rotate_xyz, record.scale)
+    _set_attribute(
+        spec,
+        "xformOpOrder",
+        Sdf.ValueTypeNames.TokenArray,
+        Vt.TokenArray(list(_XFORM_OP_ORDER)),
+        variability=Sdf.VariabilityUniform,
+    )
+    if record.origin:
+        _set_attribute(
+            spec,
+            SCATTER_ORIGIN_ATTR,
+            Sdf.ValueTypeNames.DoubleArray,
+            Vt.DoubleArray(list(record.origin)),
+            custom=True,
+        )
+    _set_attribute(spec, SCATTER_KEY_ATTR, Sdf.ValueTypeNames.UInt64, record.key, custom=True)
+    if materials:
+        _author_material_overrides(template, spec, materials.get(record.asset_rel_path))
+    return template
 
 
 def author_placement_transforms(layer: Sdf.Layer, transforms: Sequence[PlacementTransform]) -> list[str]:
@@ -1035,9 +1093,16 @@ def _within_surface_angle(normals: np.ndarray, reference, max_angle: float) -> n
 
 
 def _as_float_triple(values: Sequence[float]) -> tuple[float, float, float]:
-    """Return ``values`` as a tuple of three Python floats."""
-    x, y, z = (float(value) for value in values)
-    return (x, y, z)
+    """Return ``values`` as a tuple of three Python floats.
+
+    Raises:
+        ValueError: When ``values`` does not hold exactly three.
+    """
+    if len(values) != 3:
+        raise ValueError(f"Expected three values, got {len(values)}")
+    # Indexed rather than iterated: iterating a Gf vector goes through Python for every component, and a stamp
+    # converts three vectors for each placement it makes.
+    return (float(values[0]), float(values[1]), float(values[2]))
 
 
 def _as_array(vector: Gf.Vec3d | None) -> np.ndarray | None:
@@ -1058,7 +1123,10 @@ def _iter_placement_prims(stage: Usd.Stage, prototype_root: Sdf.Path | str) -> I
     if not root:
         return
     for container in root.GetChildren():
-        if not container.HasAttribute(IS_REMIX_SCATTER_ATTR):
+        # By name first: a patch's instancer and the viewport stand-in of that instancer carry the scatter marker
+        # too, and the stand-in holds one prim per instanced placement, none of which is a placement. Walking them
+        # cost a prim lookup each, at the first stamp of every stroke with padding and of every erase.
+        if not container.GetName().startswith(CONTAINER_PREFIX) or not container.HasAttribute(IS_REMIX_SCATTER_ATTR):
             continue
         for prim in container.GetChildren():
             if prim.HasAttribute(IS_REMIX_SCATTER_ATTR) and prim.HasAttribute(IS_REMIX_REF_ATTR):
@@ -1109,22 +1177,27 @@ def _build_records(
     stage_up: UpAxis,
     stage_meters_per_unit: float,
     layer: Sdf.Layer,
+    max_records: int | None = None,
 ) -> list[PlacementRecord]:
     """Turn the ``valid`` sample positions into placement records for ``target``.
 
     Shared tail of :func:`generate_stamp` and :func:`generate_flood`: padding rejection, weighted asset choice,
     parent-space transform composition and asset path relativization. Returns an empty list as soon as no asset can
-    be chosen.
+    be chosen, and stops at ``max_records`` records when that is given.
     """
     container_path = str(container_path_for(target.prototype_root, settings.slug()))
     relative_asset_paths: dict[str, str] = {}
     records: list[PlacementRecord] = []
+    # The palette is the same for every sample, so its weights are summed once rather than once per placement.
+    chooser = AssetChooser(assets)
     for position, normal, is_valid in zip(positions, normals, valid):
+        if max_records is not None and len(records) >= max_records:
+            break
         if not is_valid:
             continue
         if settings.padding > 0.0 and not padding_index.is_free(position, settings.padding):
             continue
-        asset = choose_asset(rng, assets)
+        asset = chooser.choose(rng)
         if asset is None:
             return []
         if settings.padding > 0.0:

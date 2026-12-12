@@ -22,10 +22,12 @@ __all__ = [
     "PreviewState",
     "clear_instancer_preview",
     "preview_path_for",
+    "resume_instancer_preview",
     "sync_instancer_preview",
 ]
 
 import asyncio
+import time
 from dataclasses import dataclass
 
 import carb
@@ -54,6 +56,20 @@ _VISIBILITY_ATTR = "visibility"
 _MESHES_ROOT = Sdf.Path(ROOTNODE_MESHES)
 # Depth of /RootNode/meshes/mesh_<HASH>/<child>, the level instancers and their stand-ins live at.
 _PROTOTYPE_DEPTH = _MESHES_ROOT.pathElementCount + 1
+# Time one update may spend authoring stand-in prims before it leaves the rest to the next update. A stand-in is one
+# prim per entry at roughly a tenth of a millisecond each before the stage composes it, so a project holding tens of
+# thousands of instanced placements took seconds to open, in a single frame; spread out, the field fills in over the
+# frames that follow while the application keeps answering. A stroke of a few hundred placements fits in one update.
+_SYNC_TIME_BUDGET = 0.03
+# Entries a sync authors in one go whatever the budget says. Painting a stroke merges the one before it, whose loose
+# prims go at once; spread over several updates, its stand-in would have that whole patch vanish and grow back a few
+# hundred placements a frame, at every stroke. Up to this many cost a quarter of a second at most, which is a pause
+# rather than a patch flickering. Only what is larger, a project opening or a flood, is paced.
+_PACE_ABOVE_ENTRIES = 2000
+# Clock the budget is measured with; tests replace it to decide when a budget runs out.
+_clock = time.perf_counter
+# Prim every entry template is authored at in its scratch layer.
+_TEMPLATE_PATH = Sdf.Path("/Entry")
 
 
 @dataclass
@@ -64,11 +80,20 @@ class PreviewState:
         ids: (N,) entry ids, one prim each.
         values: (N, 9) translate, rotateXYZ and scale of each entry.
         prototypes: (N,) object array of the prototype path each entry references.
+        complete: Whether the stand-in shows every entry of the instancer as the instancer has it. False when the
+            sync ran out of time first; ``ids`` then holds only the entries that are drawn, each with the values it
+            is really drawn with, so syncing again from this state carries on where it stopped.
+        resume: For a state that is not complete, what :func:`resume_instancer_preview` needs to carry on without
+            reading the instancer again: what the stand-in showed before the sync, what the instancer held, and the
+            indices into that of the entries still to author. Reading and comparing a large instancer costs more
+            than an update's whole budget, so a sync that did it again at every update would stop moving.
     """
 
     ids: np.ndarray
     values: np.ndarray
     prototypes: np.ndarray
+    complete: bool = True
+    resume: tuple[PreviewState, PreviewState, np.ndarray] | None = None
 
     @classmethod
     def empty(cls) -> PreviewState:
@@ -82,7 +107,11 @@ def preview_path_for(instancer_path: Sdf.Path | str) -> Sdf.Path:
 
 
 def sync_instancer_preview(
-    stage: Usd.Stage, layer: Sdf.Layer, instancer_path: Sdf.Path | str, shown: PreviewState | None = None
+    stage: Usd.Stage,
+    layer: Sdf.Layer,
+    instancer_path: Sdf.Path | str,
+    shown: PreviewState | None = None,
+    deadline: float | None = None,
 ) -> PreviewState | None:
     """Make an instancer's viewport stand-in in ``layer`` show exactly the instancer's entries.
 
@@ -90,11 +119,17 @@ def sync_instancer_preview(
     rotateXYZ and scale, beside an ``over`` that hides the instancer itself. Only entries that appeared, left or
     changed since ``shown`` are written, so an erase stamp costs the entries it erased rather than the whole patch.
 
+    With a ``deadline``, a sync with more than ``_PACE_ABOVE_ENTRIES`` entries to author stops once the clock has
+    passed it, having authored at least one, and returns a state that is not ``complete``, which
+    :func:`resume_instancer_preview` carries on from. Entries that left are always taken away first, so nothing the
+    instancer no longer holds stays on screen; an entry that changed and was not reached keeps showing what it showed.
+
     Args:
         stage: Stage the instancer is composed on.
         layer: Layer to author the stand-in in; the session layer, so it never reaches the mod.
         instancer_path: Instancer to show.
         shown: What the stand-in showed after the last sync, or None to rebuild it from nothing.
+        deadline: Value of the module clock at which to stop authoring entries, or None to author all of them.
 
     Returns:
         What the stand-in shows now, or None when there is no instancer any more and the stand-in was removed.
@@ -116,8 +151,6 @@ def sync_instancer_preview(
     _set_parent_transform(container, UsdGeom.Xformable(prim).GetLocalTransformation())
 
     changed, removed = _changed_entries(shown, current)
-    for index in changed.tolist():
-        _author_entry(layer, preview_path, int(current.ids[index]), current.prototypes[index], current.values[index])
     for entry_id in removed.tolist():
         spec = layer.GetPrimAtPath(preview_path.AppendChild(_entry_name(entry_id)))
         if spec is not None:
@@ -125,7 +158,85 @@ def sync_instancer_preview(
             # so deleting what one erase stamp took would cost the size of the patch for each entry it took. The
             # spec goes with the stand-in the next time it is rebuilt, and is reused if the entry comes back.
             spec.active = False
-    return current
+    paced = deadline is not None and len(changed) > _PACE_ABOVE_ENTRIES
+    authored = _author_entries(layer, preview_path, current, changed, deadline if paced else None)
+    if authored == len(changed):
+        return current
+    return _partly_shown(shown, current, changed[authored:])
+
+
+def resume_instancer_preview(
+    layer: Sdf.Layer, instancer_path: Sdf.Path | str, state: PreviewState, deadline: float | None = None
+) -> PreviewState:
+    """Carry on a sync that ran out of time, from what it had read, without reading the instancer again.
+
+    Only right while the instancer is as it was when the sync read it: a caller that knows it has changed syncs
+    again with :func:`sync_instancer_preview` instead, from the same state.
+
+    Args:
+        layer: Layer holding the stand-in.
+        instancer_path: Instancer the stand-in shows.
+        state: State an earlier sync or resume returned.
+        deadline: Value of the module clock at which to stop, or None to author everything that is left.
+
+    Returns:
+        What the stand-in shows now; ``state`` itself when it has nothing to resume.
+    """
+    if state.resume is None:
+        return state
+    shown, current, pending = state.resume
+    preview_path = preview_path_for(Sdf.Path(str(instancer_path)))
+    authored = _author_entries(layer, preview_path, current, pending, deadline)
+    if authored == len(pending):
+        return current
+    return _partly_shown(shown, current, pending[authored:])
+
+
+def _author_entries(
+    layer: Sdf.Layer, preview_path: Sdf.Path, current: PreviewState, indices: np.ndarray, deadline: float | None
+) -> int:
+    """Author the entries of ``current`` at ``indices``, in order, until done or the clock has passed ``deadline``.
+
+    Returns:
+        How many were authored: at least one when there is any, so a sync always moves on.
+    """
+    templates: dict[str, Sdf.Layer] = {}
+    authored = 0
+    for index in indices.tolist():
+        _author_entry(
+            layer, preview_path, int(current.ids[index]), current.prototypes[index], current.values[index], templates
+        )
+        authored += 1
+        if deadline is not None and _clock() >= deadline:
+            break
+    return authored
+
+
+def _partly_shown(shown: PreviewState, current: PreviewState, pending: np.ndarray) -> PreviewState:
+    """Return what a stand-in shows when a sync stopped before authoring the ``pending`` entries of ``current``.
+
+    Every other entry of ``current`` is drawn as the instancer has it. A pending entry that was already shown is
+    still drawn, with what it showed before, and is recorded that way so the next sync sees it as changed; a pending
+    entry that is new is not drawn at all yet.
+
+    Args:
+        shown: What the stand-in showed before the sync.
+        current: What the instancer holds.
+        pending: Indices into ``current`` of the entries the sync did not reach.
+
+    Returns:
+        The state to sync from next time, marked as not complete.
+    """
+    done = np.ones(len(current.ids), dtype=bool)
+    done[pending] = False
+    stale = np.isin(shown.ids, current.ids[pending])
+    return PreviewState(
+        ids=np.concatenate([current.ids[done], shown.ids[stale]]),
+        values=np.concatenate([current.values[done], shown.values[stale]]),
+        prototypes=np.concatenate([current.prototypes[done], shown.prototypes[stale]]),
+        complete=False,
+        resume=(shown, current, pending),
+    )
 
 
 def _changed_entries(shown: PreviewState, current: PreviewState) -> tuple[np.ndarray, np.ndarray]:
@@ -184,6 +295,12 @@ class InstancerViewportPreview:
     stage, such as a layer muted or a project opened, re-checks the instancers it can have touched. Attribute edits made
     by anything else are not followed, which keeps a live edit of a large stroke from being noticed thousands of times
     a frame; :meth:`refresh` brings everything up to date.
+
+    A stand-in with more than ``_PACE_ABOVE_ENTRIES`` entries to author spends at most ``_SYNC_TIME_BUDGET`` of an
+    update on them and leaves the rest to the updates that follow, so a stage opened with a large instanced field
+    fills in over some seconds, a few hundred placements a frame, instead of holding the application still until
+    every placement has its prim. A re-check only writes what differs from what is already shown, and an instancer
+    whose stand-in cannot be built is logged and skipped without stopping the others.
     """
 
     def __init__(self, usd_context_name: str = ""):
@@ -198,6 +315,11 @@ class InstancerViewportPreview:
         self._dirty: set[Sdf.Path] = set()
         self._dirty_prototypes: set[Sdf.Path] = set()
         self._rebuild_all = False
+        # Instancers whose stand-in is due and not finished, which the next update carries on with, and those of
+        # them to rebuild from nothing instead of from what is recorded as shown.
+        self._pending: set[Sdf.Path] = set()
+        self._fresh: set[Sdf.Path] = set()
+        self._fresh_all = False
         self._syncing = False
         self._flush_task: asyncio.Future | None = None
         self._unsubscribe = subscribe_instancer_changes(self._on_instancer_changed)
@@ -219,47 +341,83 @@ class InstancerViewportPreview:
     def refresh(self) -> None:
         """Rebuild the stand-in of every instancer on the stage now."""
         self._rebuild_all = True
+        self._fresh_all = True
         self.flush()
 
     def flush(self) -> None:
-        """Sync every stand-in that is due now instead of on the next update."""
+        """Sync every stand-in that is due now instead of over the next updates, however long that takes."""
+        self._sync_due(None)
+
+    def _sync_due(self, deadline: float | None) -> bool:
+        """Sync the stand-ins that are due, until they are all done or the clock has passed ``deadline``.
+
+        Args:
+            deadline: Value of the module clock to stop at, or None to finish everything.
+
+        Returns:
+            Whether nothing is left to do; False leaves the rest in ``_pending`` for the next call.
+        """
         stage = self._stage
         if stage is None:
             self._dirty.clear()
             self._dirty_prototypes.clear()
             self._rebuild_all = False
-            return
+            self._fresh_all = False
+            self._pending.clear()
+            self._fresh.clear()
+            return True
         if self._rebuild_all:
-            targets = set(_stage_instancers(stage)) | set(self._shown)
-            fresh = targets
+            # Re-checked against what each stand-in already shows: a layer muted or added resyncs every prototype
+            # without changing most instancers, and building tens of thousands of prims again for that held the
+            # application still. Only refresh() asks for stand-ins rebuilt from nothing.
+            due = set(_stage_instancers(stage)) | set(self._shown)
+            if self._fresh_all:
+                self._fresh.update(due)
         else:
-            targets = set(self._dirty) | {
-                path for path in self._shown if path.GetParentPath() in self._dirty_prototypes
-            }
+            due = set(self._dirty) | {path for path in self._shown if path.GetParentPath() in self._dirty_prototypes}
             for prototype in self._dirty_prototypes:
-                targets.update(_prototype_instancers(stage, prototype))
-            fresh = set()
+                due.update(_prototype_instancers(stage, prototype))
+        # Left over from the update before and not touched since, so what was read of them then still holds and they
+        # carry on from it. Anything due again may have changed and is read again.
+        resumable = self._pending - due
+        self._pending.update(due)
         self._dirty.clear()
         self._dirty_prototypes.clear()
         self._rebuild_all = False
-        if not targets:
-            return
+        self._fresh_all = False
+        if not self._pending:
+            return True
         layer = stage.GetSessionLayer()
         self._syncing = True
         try:
             with Sdf.ChangeBlock():
-                for path in sorted(targets, key=str):
-                    shown = None if path in fresh else self._shown.get(path)
-                    state = sync_instancer_preview(stage, layer, path, shown)
+                for path in sorted(self._pending, key=str):
+                    shown = None if path in self._fresh else self._shown.get(path)
+                    try:
+                        if path in resumable and shown is not None and shown.resume is not None:
+                            state = resume_instancer_preview(layer, path, shown, deadline)
+                        else:
+                            state = sync_instancer_preview(stage, layer, path, shown, deadline)
+                    except Exception as exc:  # noqa: BLE001 - one stand-in must not take the others, or the loop, down.
+                        carb.log_error(f"{_LOG_PREFIX} Updating the viewport stand-in of {path} failed: {exc}")
+                        # Forgotten rather than retried: whatever failed would fail again at every update. The next
+                        # change of the instancer rebuilds its stand-in from nothing.
+                        self._shown.pop(path, None)
+                        self._pending.discard(path)
+                        self._fresh.discard(path)
+                        continue
+                    self._fresh.discard(path)
                     if state is None:
                         self._shown.pop(path, None)
                     else:
                         self._shown[path] = state
-        except Exception as exc:  # noqa: BLE001 - a stand-in must never break the update loop it runs on.
-            carb.log_error(f"{_LOG_PREFIX} Updating the viewport stand-in of instanced scatter failed: {exc}")
-            self._shown.clear()
+                    if state is None or state.complete:
+                        self._pending.discard(path)
+                    if deadline is not None and _clock() >= deadline:
+                        break
         finally:
             self._syncing = False
+        return not self._pending
 
     def destroy(self) -> None:
         """Stop following the stage and take every stand-in back out of the session layer."""
@@ -299,6 +457,8 @@ class InstancerViewportPreview:
         self._shown.clear()
         self._dirty.clear()
         self._dirty_prototypes.clear()
+        self._pending.clear()
+        self._fresh.clear()
 
     def _on_stage_event(self, event) -> None:
         if event.type == int(omni.usd.StageEventType.OPENED):
@@ -347,8 +507,17 @@ class InstancerViewportPreview:
             self.flush()
 
     async def _flush_next_update(self) -> None:
-        await omni.kit.app.get_app().next_update_async()
-        self.flush()
+        """Sync what is due at the next update, and at the ones after it for as long as something is left."""
+        while True:
+            await omni.kit.app.get_app().next_update_async()
+            try:
+                if self._sync_due(_clock() + _SYNC_TIME_BUDGET):
+                    return
+            except Exception as exc:  # noqa: BLE001 - runs on the update loop, which a stand-in must never break.
+                carb.log_error(f"{_LOG_PREFIX} Updating the viewport stand-in of instanced scatter failed: {exc}")
+                self._pending.clear()
+                self._fresh.clear()
+                return
 
 
 def _read_entries(prim: Usd.Prim) -> PreviewState:
@@ -396,18 +565,59 @@ def _array(attribute: Usd.Attribute, count: int, width: int) -> np.ndarray | Non
     return values if len(values) == count else None
 
 
-def _author_entry(layer: Sdf.Layer, preview_path: Sdf.Path, entry_id: int, prototype: str, values: np.ndarray) -> None:
-    """Author one stand-in prim: a reference to the entry's prototype carrying the entry's three ops."""
-    spec = Sdf.CreatePrimInLayer(layer, preview_path.AppendChild(_entry_name(entry_id)))
-    if spec.HasActive():
-        # The entry was erased and is back, as after undoing the erase: its stand-in was only switched off.
-        spec.ClearActive()
+def _author_entry(
+    layer: Sdf.Layer,
+    preview_path: Sdf.Path,
+    entry_id: int,
+    prototype: str,
+    values: np.ndarray,
+    templates: dict[str, Sdf.Layer],
+) -> None:
+    """Author one stand-in prim: a reference to the entry's prototype carrying the entry's three ops.
+
+    A new entry is copied from a template of its prototype and then given its own three values. Creating the prim,
+    its reference and its four attributes one call at a time cost about 240 microseconds an entry, nearly all of it
+    in the calls themselves; one copy and three values is well under half of that, on the path every merge and every
+    project opened with instanced scatter pays once per placement.
+
+    Args:
+        layer: Layer holding the stand-in.
+        preview_path: Path of the stand-in container.
+        entry_id: Id of the entry, which names its prim.
+        prototype: Path of the prototype the entry references.
+        values: The entry's translate, rotateXYZ and scale, nine values.
+        templates: Template layers by prototype, filled as prototypes are first met and shared by a whole sync.
+    """
+    path = preview_path.AppendChild(_entry_name(entry_id))
+    spec = layer.GetPrimAtPath(path)
+    attributes = None if spec is None else spec.attributes
+    if attributes is not None and all(name in attributes for name in _XFORM_OP_ORDER):
+        if spec.HasActive():
+            # The entry was erased and is back, as after undoing the erase: its stand-in was only switched off.
+            spec.ClearActive()
+        spec.referenceList.prependedItems = [Sdf.Reference(primPath=Sdf.Path(prototype))]
+    else:
+        # A new entry, or a spec at its path that is not a whole stand-in prim, which the copy replaces.
+        template = templates.get(prototype)
+        if template is None:
+            template = templates[prototype] = _entry_template(prototype)
+        Sdf.CopySpec(template, _TEMPLATE_PATH, layer, path)
+        attributes = layer.GetPrimAtPath(path).attributes
+    attributes["xformOp:translate"].default = Gf.Vec3d(float(values[0]), float(values[1]), float(values[2]))
+    attributes["xformOp:rotateXYZ"].default = Gf.Vec3f(float(values[3]), float(values[4]), float(values[5]))
+    attributes["xformOp:scale"].default = Gf.Vec3f(float(values[6]), float(values[7]), float(values[8]))
+
+
+def _entry_template(prototype: str) -> Sdf.Layer:
+    """Return a scratch layer holding one stand-in prim of a prototype, complete but for its three values."""
+    template = Sdf.Layer.CreateAnonymous("scatter_preview_entry")
+    spec = Sdf.CreatePrimInLayer(template, _TEMPLATE_PATH)
     spec.specifier = Sdf.SpecifierDef
     spec.typeName = _XFORM_TYPE_NAME
     spec.referenceList.prependedItems = [Sdf.Reference(primPath=Sdf.Path(prototype))]
-    _set(spec, "xformOp:translate", Sdf.ValueTypeNames.Double3, Gf.Vec3d(*(float(v) for v in values[0:3])))
-    _set(spec, "xformOp:rotateXYZ", Sdf.ValueTypeNames.Float3, Gf.Vec3f(*(float(v) for v in values[3:6])))
-    _set(spec, "xformOp:scale", Sdf.ValueTypeNames.Float3, Gf.Vec3f(*(float(v) for v in values[6:9])))
+    _set(spec, "xformOp:translate", Sdf.ValueTypeNames.Double3, Gf.Vec3d(0.0))
+    _set(spec, "xformOp:rotateXYZ", Sdf.ValueTypeNames.Float3, Gf.Vec3f(0.0))
+    _set(spec, "xformOp:scale", Sdf.ValueTypeNames.Float3, Gf.Vec3f(1.0))
     _set(
         spec,
         "xformOpOrder",
@@ -415,6 +625,7 @@ def _author_entry(layer: Sdf.Layer, preview_path: Sdf.Path, entry_id: int, proto
         Vt.TokenArray(list(_XFORM_OP_ORDER)),
         variability=Sdf.VariabilityUniform,
     )
+    return template
 
 
 def _create_container(layer: Sdf.Layer, preview_path: Sdf.Path, instancer_path: Sdf.Path) -> Sdf.PrimSpec:

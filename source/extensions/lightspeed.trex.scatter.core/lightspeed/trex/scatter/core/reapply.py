@@ -76,6 +76,7 @@ from .sampling import (
     stage_up_axis,
     to_parent_space_origin,
     turn_matrix,
+    up_axis_vector,
 )
 from .settings import (
     LIVE_EDIT_SOFT_LIMIT,
@@ -474,7 +475,7 @@ def prepare_reapply(
                 continue
             origin = read_placement_origin(spec)
             if origin is None:
-                origin = _recover_origin(cache, target, current, settings)
+                origin = _recover_origin(cache, target, current, settings, stage_up_axis(stage))
                 if origin is None:
                     outcome.unresolved += 1
                     continue
@@ -801,7 +802,13 @@ class ReapplyDriver:
             self.refresh_scope()
         elif event.type in (int(omni.usd.StageEventType.CLOSING), int(omni.usd.StageEventType.OPENED)):
             self._close()
+            # The layer of the edit that was open belongs to the stage that is going. Kept, it holds that layer in
+            # memory, and a project opened again would be handed the copy still in memory rather than the file.
+            self._layer = None
             self._controller.end_preview()
+            # A turn is remembered by the paths it was given to, and a project opened again has the same paths, so
+            # without this its scatter would read as already turned by what the last session did.
+            self._controller.reset_selection_turn()
             self.refresh_scope()
 
     def _begin(self) -> bool:
@@ -1059,12 +1066,24 @@ def _recover_origin(
     target: ScatterTarget,
     current: PlacementTransform,
     settings: ScatterBrushSettings,
+    stage_up: UpAxis,
 ) -> ParentSpaceOrigin | None:
     """Recover the surface under a placement that recorded none, by projecting it back onto the capture mesh.
 
     The projection also removes whatever vertical offset the placement was painted with, which is what the recorded
     surface would have held. The stroke heading is not recoverable, so such a placement follows every setting except
     align to stroke.
+
+    The normal is turned to face the stage up axis, the side a flood paints. A capture is often wound the other way
+    round, so the normal the mesh reports can point into the ground. Composed from that normal, a conformed placement
+    would stand upside down and its vertical offset would move it the wrong way.
+
+    Args:
+        cache: Mesh cache used to project the placement onto the capture mesh.
+        target: Target the placement was painted on.
+        current: Transform the placement authors now.
+        settings: Settings whose radius and vertical offset bound how far the surface is looked for.
+        stage_up: Up axis of the stage.
 
     Returns:
         The recovered origin, or None when the placement is too far from the mesh to be standing on it.
@@ -1074,9 +1093,10 @@ def _recover_origin(
     sample = cache.closest_point(target.mesh_path, world, reach)
     if sample is None:
         return None
+    normal = Gf.Vec3d(*(float(value) for value in sample.normal))
     return to_parent_space_origin(
         Gf.Vec3d(*(float(value) for value in sample.position)),
-        Gf.Vec3d(*(float(value) for value in sample.normal)),
+        normal if Gf.Dot(normal, up_axis_vector(stage_up)) >= 0.0 else -normal,
         target.parent_world,
     )
 

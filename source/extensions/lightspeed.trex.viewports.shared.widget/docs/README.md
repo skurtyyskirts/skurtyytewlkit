@@ -65,8 +65,12 @@ is looking at, whichever way the capture wound its triangles.
 
 ## Scatter brush stroke feedback
 
-The core stops a stroke at five times the brush's Prim Budget in rendered prims, skips a mesh with more instances
-than the stroke has room left for, and stops catching up a second after the mouse is released. Each leaves part of
+The core stops a stroke at five times the brush's Prim Budget in rendered prims, or at what the scene has left under
+its Scene Limit when that is less, skips a mesh with more instances than the stroke has room left for, and stops
+catching up a second after the mouse is released. A stroke the scene stopped names the Scene Limit rather than the
+Prim Budget, since raising the budget would change nothing, and one begun on a scene already at its limit says how
+many prims the scene holds. A press also says why it starts no stroke when the anchor set in Target is not a mesh of
+this scene, or when every enabled asset of the palette belongs to another project. Each leaves part of
 the drawn path unpainted, which would read as a fault of the brush if nothing said so, so `tools/scatter_brush.py`
 reports them: the status line of the Scatter window says what the stroke did paint, then names the reason and the
 setting that changes it, and a notification says it the first time for each reason while the brush stays on. The

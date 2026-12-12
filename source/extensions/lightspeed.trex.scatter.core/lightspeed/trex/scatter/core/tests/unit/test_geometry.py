@@ -761,6 +761,52 @@ class TestMeshSurfaceCache(omni.kit.test.AsyncTestCase):
         callback = self._register_mock.call_args_list[call_index].args[1]
         callback(notice, stage)
 
+    async def test_release_mesh_caches_makes_every_live_cache_let_go_of_its_stage_and_stop_listening(self):
+        # Arrange - two caches that have each read a mesh, so each holds its stage and a listener on it
+        stage = Usd.Stage.CreateInMemory()
+        _define_quad_mesh(stage)
+        caches = [MeshSurfaceCache(lambda: stage), MeshSurfaceCache(lambda: stage)]
+        for cache in caches:
+            cache.get(_MESH_PATH)
+        subscription = self._register_mock.return_value
+
+        # Act
+        geometry_module.release_mesh_caches()
+
+        # Assert - nothing of the stage is kept, which is what lets a closed project leave memory
+        for cache in caches:
+            self.assertIsNone(cache._stage)
+            self.assertIsNone(cache._subscription)
+            self.assertEqual(len(cache._entries), 0)
+        self.assertEqual(subscription.revoke.call_count, 2)
+
+    async def test_get_after_the_stage_was_released_reads_the_mesh_of_the_stage_open_then(self):
+        # Arrange
+        stage = Usd.Stage.CreateInMemory()
+        _define_quad_mesh(stage)
+        cache = MeshSurfaceCache(lambda: stage)
+        cache.get(_MESH_PATH)
+        cache.release_stage()
+
+        # Act
+        geometry = cache.get(_MESH_PATH)
+
+        # Assert
+        self.assertIsNotNone(geometry)
+        self.assertEqual(self._register_mock.call_count, 2)
+
+    async def test_release_mesh_caches_skips_a_destroyed_cache(self):
+        # Arrange
+        stage = Usd.Stage.CreateInMemory()
+        cache = MeshSurfaceCache(lambda: stage)
+        cache.destroy()
+
+        # Act
+        geometry_module.release_mesh_caches()
+
+        # Assert
+        self.assertIsNone(cache.get(_MESH_PATH))
+
     async def test_get_with_same_path_twice_returns_cached_geometry(self):
         # Arrange
         stage = Usd.Stage.CreateInMemory()

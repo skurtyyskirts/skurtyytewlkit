@@ -26,6 +26,11 @@ Dockable **Scatter** window for the RTX Remix asset scatter brush. It edits the 
   five times its value, stops a stroke or a flood. A flood asks for confirmation when its cap is above the default or
   when what it will render is above the Prim Budget, counting the anchor's instances or, without an anchor, those of
   the meshes selected when Flood is clicked
+- Carry the Scene Limit, the number of prims all the scatter in the scene may render, and show how full the scene is:
+  the OUTPUT readout gives the scene's total against that limit, says when the scene is nearly at it, and turns to the
+  error style with the way out once nothing more can be painted. The readout is restyled from the totals counted last
+  while the limit field is dragged, so the stage is only counted when something was painted, undone or opened, and
+  the flood estimate is held to the room the scene has left
 - Keep what it shows true to the stage: undo and redo recount the OUTPUT totals and reset the Turn fields, opening
   or closing a project clears the status line and the counts of the one before, and a control that does nothing with
   the settings as they stand, such as the scale range rows while Random Scale is off, is greyed out

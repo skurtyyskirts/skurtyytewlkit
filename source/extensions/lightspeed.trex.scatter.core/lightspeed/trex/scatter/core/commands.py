@@ -250,15 +250,16 @@ class ScatterFloodCommand(omni.kit.commands.Command):
         return list(self._created_paths)
 
     def undo(self) -> None:
-        """Remove the placements created by ``do()``."""
-        if not self._created_paths:
-            return
+        """Remove the placements created by ``do()``, after giving back as prims whatever it merged."""
         layer = _find_layer(self._layer_identifier)
         if layer is None:
             return
+        # Whether or not the flood created anything: a flood whose every name was already taken authors nothing and
+        # still merges the loose placements of its layer, which an undo that stopped there left merged for good.
         for edit in reversed(self._instancing or ()):
             edit.uninstance(layer)
-        remove_placements(layer, self._created_paths)
+        if self._created_paths:
+            remove_placements(layer, self._created_paths)
 
 
 class ScatterInstanceCommand(omni.kit.commands.Command):

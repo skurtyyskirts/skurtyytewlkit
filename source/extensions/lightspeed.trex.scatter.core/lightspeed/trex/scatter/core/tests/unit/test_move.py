@@ -32,12 +32,40 @@ from lightspeed.trex.scatter.core.sampling import turn_matrix, turn_to_degrees
 from lightspeed.trex.scatter.core.placement import PlacementTransform, author_placement_transforms, remove_placements
 from lightspeed.trex.scatter.core.reapply import reapply_transforms
 from lightspeed.trex.scatter.core.sampling import twist_degrees
+from lightspeed.trex.scatter.core.settings import ScatterBrushSettings
 from lightspeed.trex.scatter.core.targets import build_prototype_target
+from lightspeed.trex.scatter.core.tests.unit.test_reapply import (
+    _HALF_SIZE,
+    _INSTANCE_ROOT,
+    _MESH_PATH,
+    _PROTOTYPE_ROOT,
+    _ScatterStageTestCase,
+    _asset,
+    _scope_of,
+    _settings,
+)
 from pxr import Gf, Sdf, UsdGeom
 
-from .test_reapply import _INSTANCE_ROOT, _PROTOTYPE_ROOT, _ScatterStageTestCase, _asset, _scope_of, _settings
-
 _PARENT_OFFSET_X = 100.0
+# The capture folded into a ridge, in the space of the instance that parents it: a near face rising along X and Y
+# under the patch, and past the crease at ``_CREASE_X`` a far face falling away along X. Neither face is square to the
+# stage up axis and the two do not tilt about one axis, so settling a placement from one onto the other twists it
+# about the new normal unless the settle is the one a recompose makes.
+_CREASE_X = 150.0
+_NEAR_RISE = 0.3
+_FAR_RISE = -0.25
+_SIDE_RISE = 0.2
+_RIDGE_EXTENT = (-500.0, 800.0)
+_NEAR_NORMAL = Gf.Vec3d(-_NEAR_RISE, -_SIDE_RISE, 1.0).GetNormalized()
+_FAR_NORMAL = Gf.Vec3d(-_FAR_RISE, -_SIDE_RISE, 1.0).GetNormalized()
+# Far enough to carry the patch, painted within 50 of the parent's origin, well past the crease onto the far face.
+_ACROSS_THE_CREASE = 300.0
+# A turn about all three axes, so that a settle applied on the wrong side of it shows.
+_RECORDED_TURN = (10.0, -20.0, 35.0)
+# A stroke direction in the parent's space that lies along neither horizontal axis, so a yaw taken from it shows.
+_STROKE_HEADING = Gf.Vec3d(1.0, 0.5, 0.0)
+# Degrees, or stage units, within which a recompose gives back what a drag left: rotateXYZ is authored as floats.
+_SAME_OP = 1e-4
 
 
 def _translate(x: float, y: float, z: float) -> Gf.Matrix4d:
@@ -59,14 +87,29 @@ def _tilt(degrees: float, pivot: Gf.Vec3d) -> Gf.Matrix4d:
     return to_origin * tip * Gf.Matrix4d().SetTranslate(pivot)
 
 
-def _up_of(rotate_xyz) -> Gf.Vec3d:
-    """The direction a placement's own up axis points once the rotateXYZ it authors is applied."""
-    rotation = (
+def _rotation_of(rotate_xyz) -> Gf.Matrix4d:
+    """The rotation a placement's rotateXYZ op applies."""
+    return (
         Gf.Matrix4d().SetRotate(Gf.Rotation(Gf.Vec3d.XAxis(), rotate_xyz[0]))
         * Gf.Matrix4d().SetRotate(Gf.Rotation(Gf.Vec3d.YAxis(), rotate_xyz[1]))
         * Gf.Matrix4d().SetRotate(Gf.Rotation(Gf.Vec3d.ZAxis(), rotate_xyz[2]))
     )
-    return rotation.TransformDir(Gf.Vec3d.ZAxis()).GetNormalized()
+
+
+def _up_of(rotate_xyz) -> Gf.Vec3d:
+    """The direction a placement's own up axis points once the rotateXYZ it authors is applied."""
+    return _rotation_of(rotate_xyz).TransformDir(Gf.Vec3d.ZAxis()).GetNormalized()
+
+
+def _degrees_between(rotate_xyz, other_xyz) -> float:
+    """How far apart, in degrees, the rotations two rotateXYZ ops apply are, whatever angles spell them."""
+    angle = (_rotation_of(rotate_xyz).GetInverse() * _rotation_of(other_xyz)).ExtractRotation().GetAngle() % 360.0
+    return min(angle, 360.0 - angle)
+
+
+def _ridge_height(x: float, y: float) -> float:
+    """Height of the ridge at a parent-space point: the near face up to the crease, the far face past it."""
+    return _NEAR_RISE * min(x, _CREASE_X) + _FAR_RISE * max(x - _CREASE_X, 0.0) + _SIDE_RISE * y
 
 
 class _MoveTestCase(_ScatterStageTestCase):
@@ -96,6 +139,86 @@ class _MoveTestCase(_ScatterStageTestCase):
         values = list(spec.attributes[SCATTER_ORIGIN_ATTR].default)
         values[3:6] = [unit[0], unit[1], unit[2]]
         spec.attributes[SCATTER_ORIGIN_ATTR].default = values
+
+    def recorded_normal(self, path: str) -> Gf.Vec3d:
+        """Return the normal of the surface a placement recorded."""
+        return Gf.Vec3d(*self.attribute(path, SCATTER_ORIGIN_ATTR)[3:6])
+
+    def record_heading(self, paths: list[str], heading: Gf.Vec3d) -> None:
+        """Give the surface every placement recorded a stroke heading, as a stamp painted along a stroke records."""
+        for path in paths:
+            spec = self.layer.GetPrimAtPath(Sdf.Path(path))
+            values = list(spec.attributes[SCATTER_ORIGIN_ATTR].default)[:6]
+            spec.attributes[SCATTER_ORIGIN_ATTR].default = values + [heading[0], heading[1], heading[2]]
+
+    def fold_the_capture_into_a_ridge(self) -> None:
+        """Replace the flat capture quad with the two faces of the ridge, wound to face up like the quad was."""
+        low, high = _RIDGE_EXTENT
+        corners = [
+            (low, -_HALF_SIZE),
+            (_CREASE_X, -_HALF_SIZE),
+            (_CREASE_X, _HALF_SIZE),
+            (low, _HALF_SIZE),
+            (_CREASE_X, -_HALF_SIZE),
+            (high, -_HALF_SIZE),
+            (high, _HALF_SIZE),
+            (_CREASE_X, _HALF_SIZE),
+        ]
+        mesh = UsdGeom.Mesh(self.stage.GetPrimAtPath(_MESH_PATH))
+        mesh.GetPointsAttr().Set([(x, y, _ridge_height(x, y)) for x, y in corners])
+        mesh.GetFaceVertexCountsAttr().Set([4, 4])
+        mesh.GetFaceVertexIndicesAttr().Set(list(range(len(corners))))
+
+    def stand_on_the_near_face(
+        self,
+        paths: list[str],
+        settings: ScatterBrushSettings | None = None,
+        turn: tuple[float, float, float] | None = None,
+        heading: Gf.Vec3d | None = None,
+    ) -> None:
+        """Record the near face of the ridge under every placement and recompose it there, as painting it there would.
+
+        Args:
+            paths: Placements to stand on the near face, each where it already stands in X and Y.
+            settings: Settings to recompose them with, the brush's test settings when None.
+            turn: Whole turn to record on top, or None to record none.
+            heading: Stroke heading to record with the surface, or None to record none.
+        """
+        transforms = []
+        for path in paths:
+            translate, rotate_xyz, scale = self.authored(path)
+            x, y = translate[0], translate[1]
+            origin = (x, y, _ridge_height(x, y), _NEAR_NORMAL[0], _NEAR_NORMAL[1], _NEAR_NORMAL[2])
+            if heading is not None:
+                origin += (heading[0], heading[1], heading[2])
+            transforms.append(PlacementTransform(path, translate, rotate_xyz, scale, origin=origin, turn=turn))
+        author_placement_transforms(self.layer, transforms)
+        self.reapply(_settings() if settings is None else settings, paths)
+
+    def across_the_crease(self) -> Gf.Matrix4d:
+        """A slide carrying the patch from the near face of the ridge onto the far one, along the ridge's own X axis."""
+        parent_world = build_prototype_target(self.stage, Sdf.Path(_PROTOTYPE_ROOT)).parent_world
+        return _translate(*parent_world.TransformDir(Gf.Vec3d(_ACROSS_THE_CREASE, 0.0, 0.0)))
+
+    def recompose(self, paths: list[str], settings: ScatterBrushSettings) -> list[PlacementTransform]:
+        """Return what a settings change to ``settings`` would author for the placements, without authoring it."""
+        _before, after, _outcome = reapply_transforms(
+            self.stage, self.layer, _scope_of(paths), settings, [_asset()], self.cache
+        )
+        return after
+
+    def assert_recomposed_to(self, recomposed: list[PlacementTransform], authored: list[tuple]) -> None:
+        """Assert that every recomposed placement authors the ops the layer holds for it, to within float rounding."""
+        self.assertEqual(len(recomposed), len(authored))
+        for transform, (translate, rotate_xyz, scale) in zip(recomposed, authored):
+            for now, was in zip((*transform.translate, *transform.scale), (*translate, *scale)):
+                self.assertAlmostEqual(now, was, delta=_SAME_OP, msg=transform.prim_path)
+            self.assertLess(_degrees_between(transform.rotate_xyz, rotate_xyz), _SAME_OP, transform.prim_path)
+
+    def assert_on_the_far_face(self, paths: list[str]) -> None:
+        """Assert that every placement recorded the far face of the ridge, so the slide did cross the crease."""
+        for path in paths:
+            self.assertLess((self.recorded_normal(path) - _FAR_NORMAL).GetLength(), 1e-6, path)
 
 
 class TestScopePivot(_MoveTestCase):
@@ -255,6 +378,35 @@ class TestMoveScope(_MoveTestCase):
 
         # Assert
         self.assertNotEqual(self.authored(sloped)[1], before)
+
+    async def test_sliding_with_conform_over_a_capture_wound_the_other_way_round_keeps_every_placement_upright(self):
+        # Arrange - the patch was painted on the side facing up, while the capture's own normals point into the ground
+        self.wind_the_capture_the_other_way_round()
+        normals = [self.recorded_normal(path) for path in self.grass]
+        ups = [_up_of(self.authored(path)[1]) for path in self.grass]
+
+        # Act
+        outcome = self.drag(_translate(30.0, 40.0, 0.0), self.grass, conform=True)
+
+        # Assert - still standing on the side it was painted on, not turned over onto its head under the floor
+        self.assertEqual(outcome.settled, len(self.grass))
+        for path, normal, up in zip(self.grass, normals, ups):
+            self.assertGreater(Gf.Dot(self.recorded_normal(path), normal), 0.0, path)
+            self.assertGreater(Gf.Dot(_up_of(self.authored(path)[1]), up), 0.999, path)
+
+    async def test_dragging_a_placement_without_a_surface_over_a_reversed_capture_records_a_surface_facing_up(self):
+        # Arrange - painted before surfaces were recorded, on a capture whose own normals point into the ground
+        legacy = self.grass[0]
+        spec = self.layer.GetPrimAtPath(Sdf.Path(legacy))
+        spec.RemoveProperty(spec.attributes[SCATTER_ORIGIN_ATTR])
+        self.wind_the_capture_the_other_way_round()
+
+        # Act
+        outcome = self.drag(_translate(30.0, 0.0, 0.0), [legacy])
+
+        # Assert - with no side of its own to keep, it takes the side a flood paints: the one facing the stage up axis
+        self.assertEqual(outcome.recovered, 1)
+        self.assertGreater(self.recorded_normal(legacy)[2], 0.999)
 
     async def test_dragging_moves_the_recorded_surface_with_the_placement(self):
         # Arrange
@@ -477,6 +629,34 @@ class TestMoveAndReapplyTogether(_MoveTestCase):
         # Assert
         self.assertEqual(self.positions(self.grass), dragged)
 
+    async def test_a_recompose_after_a_conforming_slide_onto_another_slope_gives_back_what_the_slide_left(self):
+        # Arrange - standing on the near face of the ridge as painting it there would have left it, then slid over
+        self.fold_the_capture_into_a_ridge()
+        self.stand_on_the_near_face(self.grass)
+        self.drag(self.across_the_crease(), self.grass, conform=True)
+        slid = [self.authored(path) for path in self.grass]
+
+        # Act
+        recomposed = self.recompose(self.grass, _settings())
+
+        # Assert - the settings it was painted with change nothing: the slide stood it on the slope once, not twice
+        self.assert_on_the_far_face(self.grass)
+        self.assert_recomposed_to(recomposed, slid)
+
+    async def test_a_recompose_after_a_conforming_slide_of_a_turned_patch_gives_back_what_the_slide_left(self):
+        # Arrange - the turn a recompose applies last, on top of the slope it stands the placement on
+        self.fold_the_capture_into_a_ridge()
+        self.stand_on_the_near_face(self.grass, turn=_RECORDED_TURN)
+        self.drag(self.across_the_crease(), self.grass, conform=True)
+        slid = [self.authored(path) for path in self.grass]
+
+        # Act
+        recomposed = self.recompose(self.grass, _settings())
+
+        # Assert
+        self.assert_on_the_far_face(self.grass)
+        self.assert_recomposed_to(recomposed, slid)
+
 
 class TestTurningUnderARotatedInstance(_MoveTestCase):
     """A turn must aim every placement about the axis of the ring the user grabbed.
@@ -523,6 +703,22 @@ class TestTurningUnderARotatedInstance(_MoveTestCase):
         # Assert
         for was, now in zip(before, [self.world_position(path) for path in self.grass]):
             self.assertLess((now - was).GetLength(), 1e-6, f"{now} != {was}")
+
+    async def test_a_recompose_after_a_conforming_slide_under_the_rotated_instance_gives_back_what_it_left(self):
+        # Arrange - the ridge stands at the instance's angle, so world up is not the up axis a recompose stands it on.
+        # Lifted off the surface and aligned to a stroke, so the offset and the heading have to follow onto the far face
+        settings = _settings(vertical_offset=5.0, align_to_stroke=True)
+        self.fold_the_capture_into_a_ridge()
+        self.stand_on_the_near_face(self.grass, settings=settings, turn=_RECORDED_TURN, heading=_STROKE_HEADING)
+        self.drag(self.across_the_crease(), self.grass, conform=True)
+        slid = [self.authored(path) for path in self.grass]
+
+        # Act
+        recomposed = self.recompose(self.grass, settings)
+
+        # Assert
+        self.assert_on_the_far_face(self.grass)
+        self.assert_recomposed_to(recomposed, slid)
 
 
 class TestTurnHelpers(omni.kit.test.AsyncTestCase):
@@ -600,6 +796,33 @@ class TestATurnThatSurvivesASettingsChange(_MoveTestCase):
         # Assert
         recorded = [self.attribute(path, SCATTER_TURN_ATTR) for path in self.grass]
         self.assertTrue(all(abs(value[2] - 50.0) < 1e-4 for value in recorded), recorded)
+
+    async def test_a_turn_leaves_the_heading_each_placement_recorded_alone(self):
+        # Arrange
+        self.record_heading(self.grass, _STROKE_HEADING)
+        pivot = scope_pivot(self.stage, self.layer, _scope_of(self.grass))
+        before = [tuple(self.attribute(path, SCATTER_ORIGIN_ATTR)) for path in self.grass]
+
+        # Act
+        self.drag(_yaw(40.0, pivot), self.grass)
+
+        # Assert - the turn is recorded whole, so a heading turned with it would turn the patch twice when recomposed
+        self.assertEqual([tuple(self.attribute(path, SCATTER_ORIGIN_ATTR)) for path in self.grass], before)
+
+    async def test_a_recompose_with_align_to_stroke_after_a_turn_gives_back_what_the_turn_left(self):
+        # Arrange - recomposed along its heading first, so the patch stands the way the brush would have painted it
+        aligned = _settings(align_to_stroke=True)
+        self.record_heading(self.grass, _STROKE_HEADING)
+        self.reapply(aligned, self.grass)
+        pivot = scope_pivot(self.stage, self.layer, _scope_of(self.grass))
+        self.drag(_yaw(40.0, pivot), self.grass)
+        turned = [self.authored(path) for path in self.grass]
+
+        # Act
+        recomposed = self.recompose(self.grass, aligned)
+
+        # Assert
+        self.assert_recomposed_to(recomposed, turned)
 
 
 class TestPreparedMove(_MoveTestCase):

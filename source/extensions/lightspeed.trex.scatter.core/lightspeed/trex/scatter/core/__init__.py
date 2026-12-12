@@ -22,6 +22,7 @@ __all__ = [
     "NORMAL_TYPE_ENCODINGS",
     "RANGE_PAIRS",
     "REAPPLIABLE_FIELDS",
+    "SCENE_WARNING_FRACTION",
     "ApplyTo",
     "CpuRaySurfacePicker",
     "EraseScope",
@@ -176,6 +177,8 @@ __all__ = [
     "sample_rotation_degrees",
     "sample_scale",
     "save_assets_to_carb",
+    "scene_prim_room",
+    "scene_prim_status",
     "scene_scatter_cost",
     "scope_of_placements",
     "scope_pivot",
@@ -369,6 +372,7 @@ from .settings import (
     LIVE_EDIT_SOFT_LIMIT,
     RANGE_PAIRS,
     REAPPLIABLE_FIELDS,
+    SCENE_WARNING_FRACTION,
     ApplyTo,
     EraseScope,
     Falloff,
@@ -383,6 +387,8 @@ from .settings import (
     load_assets_from_carb,
     prim_budget_status,
     save_assets_to_carb,
+    scene_prim_room,
+    scene_prim_status,
     stroke_prim_limit,
 )
 from .stroke import StrokeSession

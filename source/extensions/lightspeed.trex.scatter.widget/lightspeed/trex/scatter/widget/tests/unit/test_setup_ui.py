@@ -105,6 +105,7 @@ _EXPECTED_CONTROLS = (
     ("IntBoundedDrag", "scatter_flood_cap"),
     ("Label", "scatter_flood_estimate"),
     ("IntBoundedDrag", "scatter_prim_budget"),
+    ("IntBoundedDrag", "scatter_scene_limit"),
     ("Label", "scatter_instance_warning"),
     ("CheckBox", "scatter_instance_strokes"),
     ("Button", "scatter_instance_all"),
@@ -575,8 +576,38 @@ class TestScatterPane(omni.kit.test.AsyncTestCase):
         # Assert
         self.assertEqual(
             self.pane._instancing_label.text,
-            "1,450 placements on 8 meshes, rendering 4,350 prims: 1,200 instanced, 250 loose",
+            "1,450 placements on 8 meshes, rendering 4,350 of the 250,000 prims the scene may hold: 1,200 instanced, "
+            "250 loose",
         )
+
+    async def test_instancing_summary_of_a_scene_at_its_limit_says_how_to_paint_more_in_the_error_style(self):
+        # Arrange
+        self.controller.update_settings(scene_prim_limit=4000)
+        summary = SimpleNamespace(placements=1450, prototypes=8, instanced=1200, rendered_prims=4350)
+        with mock.patch.object(_setup_ui_module, "scene_scatter_cost", return_value=summary):
+            # Act
+            self.controller.notify_stroke_committed(10, False)
+
+        # Assert
+        self.assertIn("The scene is at its limit", self.pane._instancing_label.text)
+        self.assertIn("Scene Limit", self.pane._instancing_label.text)
+        self.assertEqual(self.pane._instancing_label.style_type_name_override, _setup_ui_module._STATUS_ERROR_STYLE)
+
+    async def test_raising_the_scene_limit_clears_the_warning_without_counting_the_stage_again(self):
+        # Arrange - the stage is counted when something is painted, not while a limit field is dragged
+        self.controller.update_settings(scene_prim_limit=4000)
+        summary = SimpleNamespace(placements=1450, prototypes=8, instanced=1200, rendered_prims=4350)
+        with mock.patch.object(_setup_ui_module, "scene_scatter_cost", return_value=summary) as counted:
+            self.controller.notify_stroke_committed(10, False)
+            counted.reset_mock()
+
+            # Act
+            self.controller.update_settings(scene_prim_limit=500000)
+
+        # Assert
+        counted.assert_not_called()
+        self.assertNotIn("The scene is at its limit", self.pane._instancing_label.text)
+        self.assertEqual(self.pane._instancing_label.style_type_name_override, _setup_ui_module._STATUS_STYLE)
 
     async def test_undo_recounts_the_instancing_summary(self):
         # Arrange - an undo adds or removes scatter without any stroke committing
@@ -587,7 +618,8 @@ class TestScatterPane(omni.kit.test.AsyncTestCase):
 
         # Assert
         self.assertEqual(
-            self.pane._instancing_label.text, "3 placements on 1 meshes, rendering 3 prims: 0 instanced, 3 loose"
+            self.pane._instancing_label.text,
+            "3 placements on 1 meshes, rendering 3 of the 250,000 prims the scene may hold: 0 instanced, 3 loose",
         )
 
     async def test_settings_change_from_outside_the_fields_hands_it_to_the_driver_before_finishing_the_edit(self):

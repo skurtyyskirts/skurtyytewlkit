@@ -162,8 +162,14 @@ The gizmo's arrows and its rings are separate gestures, so a drag is either a sl
 two differently.
 
 A slide carries each placement's recorded surface through the drag and projects it back onto the target's capture
-mesh, so a patch slides along the ground instead of floating, and applies the rotation that takes the old normal to
-the new one, which is what tilts it onto a slope. That rotation is applied only when `conform_to_surface` is on, so a
+mesh, so a patch slides along the ground instead of floating, and stands it on the surface it lands on, which is what
+tilts it onto a slope. The rotation it applies is the one that undoes standing on the old normal and stands on the
+new one, built exactly as `compose_parent_space_transform` builds it, rather than the shortest turn between the two
+normals. The two differ by a twist about the normal, and only the first leaves what a later settings change would
+recompose; the shortest turn, recorded as a turn of the patch on top of the new normal, tilted the patch twice the
+next time any setting was touched. A surface the slide finds is turned to face the side the placement already stood
+on, since a capture's own normals often point into the ground and would stand the patch on its head. That rotation is
+applied only when `conform_to_surface` is on, so a
 patch the brush was told to stand straight up is not tipped over by the ground it is slid across. How far a placement
 looks for the surface is the size of the mesh it belongs to, so lifting a patch settles it back down and sliding it
 past the edge stops it at the edge, while geometry it was not painted on is never searched.
@@ -271,6 +277,13 @@ with the size of the capture or the strength of the settings:
   path unpainted and reports it through `cut_short`, where it used to freeze the application at mouse-up for as long
   as the backlog took. The stamp centres of a segment are projected in one batched query
   (`MeshSurfaceCache.closest_samples`).
+- **Hidden walk stamps.** The walk between two samples runs in a straight line, so when the cursor goes over the edge
+  of a surface and the next pick lands on one far below it, the line passes through the air beside the edge, at any
+  drag speed, and its centres snap onto faces no pick reached, such as those under a deck. `StrokeSession` casts a ray
+  from the view point to each walked centre against the target mesh and skips one that the mesh hides by more than half
+  a stamp spacing. A layer thinner than that, such as a decal, hides nothing. Samples themselves are never tested (a
+  pick is what the cursor hit), and a session without a view point tests nothing. Only stamp centres are tested: a
+  stamp's candidates still snap onto the closest surface within the radius, which can be one the camera cannot see.
 - **Stroke limit.** One stroke, and one flood, stops adding placements at `stroke_prim_limit(prim_budget)` rendered
   prims, five times the budget and the point where the counter turns red. A placement renders once per instance of
   its prototype, so the limit is counted in rendered prims: `StrokeSession` trims the stamp that would pass it, sets
@@ -280,7 +293,42 @@ with the size of the capture or the strength of the settings:
   `flood_targets` draws `_FLOOD_OVERSAMPLE` samples for each
   placement a target still has room for, keeps what fits and reports it through `FloodOutcome.limited`. Without it a
   long drag with `padding` at 0, or a short one over
-  a mesh with hundreds of instances, could author more than the game or the Toolkit can draw.
+  a mesh with hundreds of instances, could author more than the game or the Toolkit can draw. The flood composes only
+  the placements it has room for (`generate_flood(max_records=...)`): the oversampling is there for the samples
+  padding and the surface angle reject, and composing the surplus only to drop it cost up to four times the work.
+- **Scene limit.** The stroke limit bounds one action, and nothing bounded the next one, so a field grew to whatever
+  the artist kept painting. `scene_prim_limit` (250,000 rendered prims by default, one million at most) bounds all the
+  scatter on a stage: a stroke and a flood count the stage once before they start (`scene_scatter_cost`) and take the
+  smaller of their own limit and the room the stage has left (`scene_prim_room`). `StrokeSession.scene_limited` and
+  `FloodOutcome.scene_limited` say which of the two stopped an action, so the report names the setting that would
+  allow more. A stroke on a stage already at its limit places nothing and says so; erasing is never limited. The
+  number comes from a measurement, not a guess: with a grass clump of eight prims the Toolkit holds 20 to 30 KB of
+  memory per placement, instanced or not, because the viewport stand-in is a prim per placement, so a million blades
+  is more than 20 GB before the renderer has drawn one. A preset never changes the limit (`apply_preset` keeps it),
+  because how much a scene may hold belongs to the scene and the machine rather than to a brush.
+- **Authoring from a template.** A placement is a prim, a reference, ten attributes and the overs of its texture
+  inputs. Each Python call into Sdf costs 5 to 20 µs, so creating those one at a time cost about 380 µs a placement,
+  most of what a batch spent. `author_placements` builds one whole placement per asset in a scratch layer, copies it
+  for every other record with one `Sdf.CopySpec`, and writes the six values that differ: 170 to 265 µs a placement on
+  a composed stage where it was 490, for the same specs, when thousands are authored at once as a flood, a redo or a
+  split does. A stroke authors stamp by stamp, two or three placements at a time, so `StrokeSession` keeps the
+  templates for the whole stroke; built per stamp they cost more than they saved. Even so a stroke gains only 5 to 17
+  percent (2.8 ms a stamp where it was 3.4, five assets at a density of 8), because what a stamp mostly pays is the
+  stage taking in each stamp's edit, 1.5 to 2 ms that grows with the placements already in the container. The stand-in
+  builds its entries from a template as well, at 150 µs an entry where it was 300.
+- **Asset choice.** `AssetChooser` sums the palette's weights once per stamp and looks one uniform draw up in them,
+  where `Generator.choice` validated and summed the same weights for every placement (about 80 µs each). It applies
+  the arithmetic `choice` does, so a seed chooses the assets it always chose.
+- **Stand-in pacing.** A sync with more than `_PACE_ABOVE_ENTRIES` (2,000) entries to author spends at most
+  `_SYNC_TIME_BUDGET` (30 ms) of an update on them and carries on at the next one, from what it read the first time
+  (`resume_instancer_preview`): reading and comparing a large instancer again at every update would cost more than
+  the budget and stop the sync moving. A stage opened with 30,000 instanced placements fills in over about six
+  seconds, some 300 a frame at 16 frames a second, and 100,000 over about half a minute at 11, where one frame used
+  to hold the application still for nine seconds at 30,000. Smaller syncs are authored in one go: painting a stroke
+  merges the one before it, and spread over updates that whole patch would vanish and grow back at every stroke. A
+  resync of the capture, as from a layer muted or added, re-checks each stand-in against what it already shows
+  instead of rebuilding all of them, and an instancer whose stand-in fails is logged and skipped without stopping
+  the others.
 - **Padding across instances.** Padding is measured between the surface points placements were painted on, not
   between where they stand, so a vertical offset cannot be used to stack placements on one spot. A placement authored
   under a prototype stands on every instance of it, so a stroke that crosses from one instance to another of the same
@@ -313,6 +361,32 @@ with the size of the capture or the strength of the settings:
   and skips painted placements with everything beneath them, which a field of grass would otherwise make it walk on
   every pick.
 
+### Across scenes and projects
+
+Placements are authored under `mesh_<HASH>` in the mod layer, so scatter painted in one capture shows in every capture
+of the game that holds that mesh; nothing has to be done to carry it over. What does have to follow a change of scene
+is the brush itself, which keeps a good deal between sessions and between projects.
+
+- **The palette.** The asset list persists in carb, so after a project is opened it can hold assets of the project
+  that was open before. Painted, such an asset is referenced by a path that climbs out of the project
+  (`../../OtherProject/assets/...`): it renders locally and is lost when the mod is packaged. `asset_in_project`
+  applies the Toolkit's own rule (under the folder of the stage's root layer and not under its dependencies folder),
+  and a stroke, a flood and a scatter group paint only with `paintable_assets`. The assets left out are named, with
+  the way to bring them in (adding them again through ASSETS copies them into the project), and stay in the palette
+  for when the other project is opened again. A stage that was never saved has no project to be outside of.
+- **The anchor.** `anchor_prototype_path` is a persisted setting too. One that names a mesh absent from the scene
+  resolved to nothing and the brush did nothing without a word; a press now says so and how to set another.
+- **What was read from the stage.** Each `MeshSurfaceCache` and the index of instances hold the stage they last read,
+  with a listener on it, until they are next asked something. With the brush off nothing asks, so a closed project
+  stayed in memory, whole, beside the next one. The extension releases them when the stage closes
+  (`release_mesh_caches`, `reset_instance_index`); the viewport tool commits a stroke still open and forgets what its
+  cursor was over, because captures of one game share their prim paths and a stale hover would read as a surface of
+  the new scene; the live-edit driver drops the layer of the edit it had open; and the turn recorded for a selection
+  is reset, since a project opened again has the same paths.
+- **Measurements and textures.** An asset ingested again is measured again (`measured_hash`), a texture set that
+  found nothing is looked for again when a project opens, and an unreadable `.meta` sidecar reads as an asset with no
+  ingestion hash instead of stopping every stroke.
+
 ### Scatter groups
 
 A scatter group is a named flood that an agent asks for in words ("a heavy amount of grass on the grass, longer,
@@ -333,7 +407,9 @@ holds no state of its own:
   palette does) and settings are all checked before the first edit, so a refused request changes nothing. A group
   stops at the same rendered-prim limit a flood from the window does, at the default budget, and records
   `prim_limited` when it did, so an agent reading a count below the cap is told a heavier amount would add nothing
-  rather than left to conclude the surface is full.
+  rather than left to conclude the surface is full. The scene limit is the one thing a group takes from the user's
+  brush settings: built on the default, a group would let an agent paint past a limit the user lowered for a weak
+  machine, or be refused under one the user raised.
 - **Record.** Each group is recorded as JSON in the `remixScatterGroups` custom layer data of the layer it authors,
   with asset paths relative to that layer, so it can be retuned in a later session and travels with the mod.
 - **Edits.** Create, update and remove are one undo group each. Update removes the group's specs with
@@ -375,6 +451,11 @@ holds no state of its own:
 - `PrimBudgetStatus`, `prim_budget_status`, `ALERT_BUDGET_MULTIPLE`, `stroke_prim_limit` — classify a stroke's
   rendered-prim total against the `prim_budget` setting so a UI can report an expensive stroke, and give the total at
   which a stroke or a flood stops
+- `scene_prim_room`, `scene_prim_status`, `SCENE_WARNING_FRACTION` — what the scatter on a stage may still grow by
+  under `scene_prim_limit`, and how full the stage is, for the Scatter window's readout
+- `release_mesh_caches`, `MeshSurfaceCache.release_stage` — make every mesh cache let go of a stage that is closing
+- `asset_in_project`, `ScatterBrushController.paintable_assets`, `foreign_assets`, `report_foreign_assets` — which
+  palette assets belong to the open project, which a stroke, a flood or a group is allowed to paint with
 - `FloodOutcome`, `flood_sample_count` — what a flood placed, what it renders and whether its limit stopped it, and
   how many samples a target would take before any cap
 - `prune_inert_overs` — remove the empty `over` ancestors authoring left behind once the scatter under them is gone
@@ -421,10 +502,23 @@ holds no state of its own:
   with the file is reported at the start of a stroke. Correcting it, or an asset's measurements landing, re-applies
   to the selected placements live, the way a brush setting does; adding, removing, re-weighting or re-texturing a
   palette entry does not, because none of those change a placement that is already painted
-- One stroke or one flood stops at five times `prim_budget` rendered prims. The limit is per stroke, not per scene:
-  nothing stops a second stroke from adding as much again, and the scene total is only reported. A mesh with more
-  instances than the limit cannot be painted on at all until `prim_budget` is raised, because one placement on it
-  already renders more than a stroke may add
+- One stroke or one flood stops at five times `prim_budget` rendered prims, and all the scatter on a stage stops at
+  `scene_prim_limit`. A mesh with more instances than either leaves room for cannot be painted on at all until that
+  limit is raised, because one placement on it already renders more than may be added. The scene limit is counted
+  when a stroke or a flood starts, so scatter added by something else while a stroke is being dragged is not seen by
+  that stroke
+- The scene limit counts rendered prims, which is what the Toolkit pays in memory, not how heavy each asset is: an
+  asset of fifty prims costs several times what one of eight does at the same count. A scene of large assets should be
+  given a lower limit by hand
+- Painting the next stroke still merges the one before it, which holds the application for about 0.6 s per thousand
+  placements of that earlier stroke, measured without a renderer attached; most of it is reading each placement back
+  from its layer before it can become an instancer entry. A stroke of a few hundred placements does not show it; a
+  stroke of several thousand does, at the mouse-up of the stroke after it. Removing the merge from that moment
+  altogether would mean merging when the brush is switched off or the project is saved instead
+- A stroke slows down as it grows: each stamp is one edit the stage takes in, and taking it in costs more the more
+  placements the container already holds (1.4 ms a stamp at the start of a stroke of 3,500 placements, 2 ms at its
+  end, without a renderer attached). The stroke stays responsive, because it is paced, but the brush trails the
+  cursor sooner on a long dense stroke than on a short one
 - A live edit, a gizmo drag and a re-apply compose a placement against the first instance of its prototype, not the
   instance it was painted through. Instances of one mesh that the game placed at different rotations or scales
   therefore show an edited patch slightly differently from how it was painted on any but the first; recording the
@@ -467,6 +561,10 @@ holds no state of its own:
   where it belongs, or sliding it with the arrows, is what places a patch
 - A turn stays with the scatter it was given to and never reaches the next stroke. The base rotation, or the
   palette's up axis, is where an asset that comes out lying down is corrected for good
+- A ring turn that tips a patch painted with a vertical offset carries the offset round with the turn, while a
+  recomposition puts it back along the surface normal, so the next settings change moves such a patch by the
+  difference. A patch slid with Conform to Surface before the slide was made exact keeps the extra tilt it recorded
+  then; turning it back by hand, or repainting it, is what removes it
 - `max_surface_angle` decides where stamps land, so like the brush settings it affects the next stroke only
 - The preview ends as soon as anything else reaches the undo stack, so a stroke tuned, then followed by some other
   edit, can no longer be taken away together with its tuning in one undo; each later edit of it is an undo step of its

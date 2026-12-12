@@ -17,10 +17,13 @@
 
 import pathlib
 import tempfile
+from unittest import mock
 
 import omni.kit.test
+from lightspeed.trex.scatter.core import materials as materials_module
 from lightspeed.trex.scatter.core.materials import (
     APERTURE_PBR_TEXTURE_INPUTS,
+    asset_source_hash,
     build_materials_payload,
     resolve_asset_texture_set,
 )
@@ -447,6 +450,50 @@ class TestResolveAssetTextureSet(_AssetFixture):
 
         # Act / Assert
         self.assertNotEqual(resolve_asset_texture_set(asset).source_hash, "")
+
+    async def test_asset_source_hash_with_an_unreadable_sidecar_returns_an_empty_hash(self):
+        cases = [
+            ("cut short while it was written", '{"base_hash": "0123'),
+            ("empty", ""),
+            ("not a JSON object", "null"),
+        ]
+        for index, (title, content) in enumerate(cases):
+            with self.subTest(title=title):
+                # Arrange
+                asset = self._root / f"asset_{index}.usda"
+                asset.write_text(_NO_MATERIAL_USDA, encoding="utf-8")
+                asset.with_name(f"{asset.name}.meta").write_text(content, encoding="utf-8")
+
+                # Act
+                source_hash = asset_source_hash(asset.as_posix())
+
+                # Assert
+                self.assertEqual(source_hash, "")
+
+    async def test_asset_source_hash_with_an_unreadable_sidecar_warns_once_per_asset(self):
+        # Arrange - every stroke asks for the hash, so a warning per call would fill the log
+        asset = self._root / "asset.usda"
+        asset.write_text(_NO_MATERIAL_USDA, encoding="utf-8")
+        asset.with_name(f"{asset.name}.meta").write_text('{"base_hash": "0123', encoding="utf-8")
+
+        with mock.patch.object(materials_module.carb, "log_warn") as log_warn:
+            # Act
+            for _ in range(3):
+                asset_source_hash(asset.as_posix())
+
+        # Assert
+        log_warn.assert_called_once()
+
+    async def test_an_asset_with_an_unreadable_sidecar_still_resolves_with_an_empty_hash(self):
+        # Arrange - the palette resolves every entry when it opens, so one bad sidecar must not keep it shut
+        asset = self._write_asset(inputs={_DIFFUSE: "./SubUSDs/textures/brick_albedo.a.rtex.dds"})
+        pathlib.Path(f"{asset}.meta").write_text('{"base_hash": "0123', encoding="utf-8")
+
+        # Act
+        texture_set = resolve_asset_texture_set(asset)
+
+        # Assert
+        self.assertEqual((texture_set.source_hash, texture_set.assigned), ("", (_DIFFUSE,)))
 
 
 class TestBuildMaterialsPayload(omni.kit.test.AsyncTestCase):

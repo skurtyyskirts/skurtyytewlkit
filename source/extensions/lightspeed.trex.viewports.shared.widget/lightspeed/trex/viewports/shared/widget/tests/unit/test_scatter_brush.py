@@ -40,6 +40,7 @@ from lightspeed.trex.scatter.core import (
     ScatterBrushSettings,
     ScatterMode,
     SurfaceHit,
+    TargetMode,
     UpAxis,
 )
 from lightspeed.trex.scatter.core import controller as controller_module
@@ -809,6 +810,67 @@ class TestScatterBrushTool(omni.kit.test.AsyncTestCase):
         self.assertIsNone(self._tool._session)
         self.assertEqual(statuses, [("Add at least one ingested asset to the scatter brush", True)])
 
+    async def test_drag_began_with_only_assets_of_another_project_reports_them_and_starts_nothing(self):
+        # Arrange - the palette outlives the project it was filled in, so every asset in it can belong elsewhere
+        self._hover()
+        with (
+            mock.patch.object(self._controller, "paintable_assets", return_value=[]),
+            mock.patch.object(self._controller, "report_foreign_assets", return_value=1) as reported,
+        ):
+            # Act
+            self._tool._on_drag_began(self._tool._drag)
+
+        # Assert
+        reported.assert_called_once_with(_CONTEXT_NAME)
+        self.assertIsNone(self._tool._session)
+        self.assertEqual(self._placements(), [])
+
+    async def test_drag_began_paints_with_the_assets_that_belong_to_the_open_project_only(self):
+        # Arrange
+        self._hover()
+        paintable = self._controller.assets
+        with (
+            mock.patch.object(self._controller, "paintable_assets", return_value=paintable),
+            mock.patch.object(
+                scatter_brush_module, "StrokeSession", wraps=scatter_brush_module.StrokeSession
+            ) as session_class,
+        ):
+            # Act
+            self._tool._on_drag_began(self._tool._drag)
+
+        # Assert
+        self.assertIs(session_class.call_args.args[2], paintable)
+
+    async def test_drag_began_in_anchor_mode_with_an_anchor_missing_from_the_scene_says_so_and_starts_nothing(self):
+        # Arrange - the anchor is a persisted setting, so it can name a mesh of the project that was open before
+        self._controller.update_settings(
+            target_mode=TargetMode.ANCHOR, anchor_prototype_path=f"{ROOTNODE_MESHES}/mesh_FFFFFFFFFFFFFFFF"
+        )
+        statuses = self._collect_statuses()
+        self._hover()
+
+        # Act
+        self._tool._on_drag_began(self._tool._drag)
+
+        # Assert
+        self.assertIn((scatter_brush_module._NO_ANCHOR_MESSAGE, True), statuses)
+        self.assertIsNone(self._tool._session)
+
+    async def test_stage_closing_during_a_stroke_commits_it_and_forgets_what_the_cursor_was_over(self):
+        # Arrange
+        self._begin_stroke()
+        placed = len(self._placements())
+        event = SimpleNamespace(type=int(omni.usd.StageEventType.CLOSING))
+
+        # Act
+        self._tool._on_stage_event(event)
+
+        # Assert - the stroke is one undo step of the stage that is going, and nothing of that stage is kept
+        self.assertIsNone(self._tool._session)
+        self.assertEqual(self._committed, [(placed, False)])
+        self.assertIsNone(self._tool._last_hover)
+        self.assertIsNone(self._tool._selection_key)
+
     async def test_drag_began_hides_selection_layer(self):
         # Arrange
         self._hover()
@@ -1253,6 +1315,50 @@ class TestScatterBrushTool(omni.kit.test.AsyncTestCase):
         self.assertTrue(statuses[-1][0].endswith(scatter_brush_module._LIMIT_REACHED_MESSAGE.format(limit=5)))
         self.assertTrue(statuses[-1][1])
         self.assertEqual(self._post_notification.call_count, 1)
+
+    async def test_begin_stroke_with_little_scene_room_trims_the_stamp_and_names_the_scene_on_the_counter(self):
+        # Arrange - the scene may hold 3 rendered scatter prims, fewer than the 8 one stamp draws
+        self._controller.update_settings(scene_prim_limit=3)
+
+        # Act
+        self._begin_stroke()
+
+        # Assert
+        self.assertEqual(len(self._placements()), 3)
+        self.assertTrue(self._tool._counter_label.text.endswith(scatter_brush_module._SCENE_LIMIT_SUFFIX))
+        self.assertEqual(self._tool._counter_status, PrimBudgetStatus.ALERT)
+
+    async def test_drag_ended_at_the_scene_limit_says_which_setting_allows_more(self):
+        # Arrange
+        self._controller.update_settings(scene_prim_limit=3)
+        statuses = self._collect_statuses()
+        self._begin_stroke()
+
+        # Act
+        self._tool._on_drag_ended(self._tool._drag)
+
+        # Assert - what the stroke did paint, then that the scene, not the stroke, is what is full
+        expected = scatter_brush_module._SCENE_LIMIT_REACHED_MESSAGE.format(limit=3)
+        self.assertIn((f"Painted 3 placements, rendering 3 prims. {expected}", True), statuses)
+        self.assertIn("Scene Limit", expected)
+        self._post_notification.assert_called_once()
+        self.assertEqual(self._committed, [(3, False)])
+
+    async def test_stroke_on_a_scene_already_at_its_limit_paints_nothing_and_says_why(self):
+        # Arrange - a first stroke fills the scene, so the next one starts with no room at all
+        self._controller.update_settings(scene_prim_limit=3)
+        self._begin_stroke()
+        self._tool._on_drag_ended(self._tool._drag)
+        statuses = self._collect_statuses()
+        self._begin_stroke()
+
+        # Act
+        self._tool._on_drag_ended(self._tool._drag)
+
+        # Assert
+        self.assertEqual(len(self._placements()), 3)
+        expected = scatter_brush_module._SCENE_FULL_MESSAGE.format(total=3, limit=3)
+        self.assertEqual(statuses[-1], (expected, True))
 
     async def test_begin_stroke_on_a_mesh_with_more_instances_than_the_prim_limit_shows_an_empty_counter(self):
         # Arrange - six instances, so one placement alone renders more than the limit of 5

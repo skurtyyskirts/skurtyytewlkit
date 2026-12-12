@@ -144,9 +144,10 @@ class ScatterGroupModel(BaseServiceModel):
     prim_limited: bool = Field(
         False,
         description=(
-            "Whether the group stopped at the limit on what one scatter may add to the rendered stage. That limit "
-            "counts every placement once per instance of the mesh it is on, so it is reached soonest on surfaces "
-            "that repeat many times. A higher amount or max_instances adds nothing then."
+            "Whether the group stopped at the limit on what one scatter may add to the rendered stage, or at the "
+            "limit on all the scatter the scene may hold. Both count every placement once per instance of the mesh "
+            "it is on, so they are reached soonest on surfaces that repeat many times. A higher amount or "
+            "max_instances adds nothing then; removing other scatter groups makes room under the scene limit."
         ),
     )
 

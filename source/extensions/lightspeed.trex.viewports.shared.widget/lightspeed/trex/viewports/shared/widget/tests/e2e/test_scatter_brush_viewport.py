@@ -29,7 +29,14 @@ from lightspeed.common.constants import IS_REMIX_REF_ATTR
 from lightspeed.hydra.remix.core import RemixSupport
 from lightspeed.trex.contexts.extension import get_instance as _get_context_manager
 from lightspeed.trex.contexts.setup import Contexts as _TrexContext
-from lightspeed.trex.scatter.core import ApplyTo, ScatterBrushSettings, ScatterMode, get_scatter_brush_controller
+from lightspeed.trex.scatter.core import (
+    ApplyTo,
+    MeshSurfaceCache,
+    ScatterBrushSettings,
+    ScatterMode,
+    get_scatter_brush_controller,
+)
+from lightspeed.trex.scatter.core import stroke as stroke_module
 from lightspeed.trex.scatter.core.constants import IS_REMIX_SCATTER_ATTR
 from lightspeed.trex.viewports.manipulators import global_selection as _global_selection
 from lightspeed.trex.viewports.shared.widget import create_instance as _create_viewport_instance
@@ -73,12 +80,14 @@ _BRUSH_SETTINGS = {
 # Erase strokes use a wider brush than the paint stroke so clumps generated at the rim of a paint stamp are covered
 # even when the erase picks land a few units away from the paint picks.
 _ERASE_RADIUS = 90.0
-# mesh_0AB745B8BEE1F16B is Z-up capture geometry whose only solid, walkable surface is a deck at z = 0 covering
-# x[-1152, -752] y[1528, 1664]; the stroke below stays inside it with the brush radius to spare.
+# mesh_0AB745B8BEE1F16B is Z-up capture geometry whose top is a deck at z = 0 covering x[-1152, -752] y[1528, 1664];
+# the stroke below stays inside it with the brush radius to spare. The same mesh also holds a floor 508 units below,
+# reaching out past the deck's edge, and the faces that close the space under the deck.
 _FLOOR_CAMERA_POSITION = Gf.Vec3d(-955.0, 1000.0, 700.0)
 _FLOOR_CAMERA_TARGET = Gf.Vec3d(-955.0, 1596.0, 0.0)
 _FLOOR_STROKE = (Gf.Vec3d(-1080.0, 1596.0, 0.0), Gf.Vec3d(-830.0, 1596.0, 0.0))
 _FLOOR_SURFACE_Z = 0.0
+_LOWER_FLOOR_Z = -508.0
 _SURFACE_Z_TOLERANCE = 24.0
 # mesh_CED45075A077A49A exposes a flat top strip at z = 0 covering x[640, 768] y[1088, 1104].
 _WALL_STROKE = (Gf.Vec3d(660.0, 1096.0, 0.0), Gf.Vec3d(748.0, 1096.0, 0.0))
@@ -252,18 +261,20 @@ class TestScatterBrushViewportE2E(OmniUiTest):
         await ui_test.human_delay()
 
         # From high above, both the floor deck and the top of the second captured mesh are in view, so one drag
-        # crosses the deck, the gap where nothing is under the cursor, and then the wall top.
+        # crosses the deck, the floor's lower level far below the deck's edge, and then the wall top.
         await self.__aim_camera(_WIDE_CAMERA_POSITION, _WIDE_CAMERA_TARGET)
         world_points = [*_FLOOR_STROKE, *_WALL_STROKE]
         self.assertTrue(
             all(self.__is_in_view(point) for point in world_points),
             "The wide camera no longer frames both captured surfaces, so a single stroke cannot cross them",
         )
-        await self.__drag([self.__screen_point(point) for point in world_points])
+        stamps = await self.__drag_recording_stamps([self.__screen_point(point) for point in world_points])
 
-        # Each surface got its own container under its own prototype.
+        # Each surface got its own container under its own prototype, and the stroke stamped only where the camera
+        # sees the mesh it paints, however far the cursor jumped from one sample to the next.
         self.assertGreaterEqual(len(self.__scatter_placements(_FLOOR_PROTOTYPE)), 1)
         self.assertGreaterEqual(len(self.__scatter_placements(_WALL_PROTOTYPE)), 1)
+        self.__assert_seen_from_camera(stamps)
 
     async def test_stroke_with_the_floor_selected_paints_only_the_floor(self):
         # The user selects the captured floor and leaves the brush on its default: painting on the selection.
@@ -272,17 +283,28 @@ class TestScatterBrushViewportE2E(OmniUiTest):
         self._controller.set_mode(ScatterMode.PAINT)
         await ui_test.human_delay()
 
-        # The same drag that crosses both surfaces when the brush paints on every mesh.
+        # The same drag that crosses both surfaces when the brush paints on every mesh. Past the deck's edge it runs
+        # down the deck's front face, which this camera sees, and on to the floor's lower level: both are the selected
+        # mesh, so the brush paints them too.
         await self.__aim_camera(_WIDE_CAMERA_POSITION, _WIDE_CAMERA_TARGET)
-        await self.__drag([self.__screen_point(point) for point in (*_FLOOR_STROKE, *_WALL_STROKE)])
+        stamps = await self.__drag_recording_stamps(
+            [self.__screen_point(point) for point in (*_FLOOR_STROKE, *_WALL_STROKE)]
+        )
 
-        # Only the selected floor received clumps, and they sit on its deck.
-        floor_placements = self.__scatter_placements(_FLOOR_PROTOTYPE)
-        self.assertGreaterEqual(len(floor_placements), 1)
+        # Only the selected floor received clumps, starting with the deck the drag began on.
         self.assertEqual([], self.__scatter_placements(_WALL_PROTOTYPE))
-        for placement in floor_placements:
-            translate = placement.GetAttribute("xformOp:translate").Get()
-            self.assertAlmostEqual(_FLOOR_SURFACE_Z, translate[2], delta=_SURFACE_Z_TOLERANCE, msg=str(placement))
+        floor_heights = [
+            placement.GetAttribute("xformOp:translate").Get()[2]
+            for placement in self.__scatter_placements(_FLOOR_PROTOTYPE)
+        ]
+        self.assertTrue(
+            any(abs(height - _FLOOR_SURFACE_Z) <= _SURFACE_Z_TOLERANCE for height in floor_heights), floor_heights
+        )
+        # The stroke walked from the deck's edge down to the lower floor in one step of the cursor. That walk passes
+        # next to the faces under the deck, which the camera cannot see and the cursor never crossed, and must not
+        # stamp them.
+        self.assertTrue(any(center[2] <= _LOWER_FLOOR_Z + _SURFACE_Z_TOLERANCE for _mesh_path, center in stamps))
+        self.__assert_seen_from_camera(stamps)
 
     async def test_b_hold_wheel_changes_radius_without_moving_camera(self):
         self._controller.set_mode(ScatterMode.PAINT)
@@ -434,6 +456,35 @@ class TestScatterBrushViewportE2E(OmniUiTest):
         await ui_test.human_delay()
         await ui_test.input.emulate_mouse(MouseEventType.LEFT_BUTTON_UP, points[-1])
         await ui_test.human_delay(human_delay_speed=30)
+
+    async def __drag_recording_stamps(self, points: Sequence[Vec2]) -> list[tuple[Sdf.Path, Gf.Vec3d]]:
+        """Drag through ``points`` and return the mesh and world centre of every stamp the stroke made."""
+        with mock.patch.object(stroke_module, "generate_stamp", wraps=stroke_module.generate_stamp) as generate_stamp:
+            await self.__drag(points)
+        return [
+            (call.args[1].mesh_path, Gf.Vec3d(*(float(value) for value in call.args[2].position)))
+            for call in generate_stamp.call_args_list
+        ]
+
+    def __assert_seen_from_camera(self, stamps: Sequence[tuple[Sdf.Path, Gf.Vec3d]]):
+        """Assert that no part of its own mesh stands between the camera and any stamp centre."""
+        self.assertTrue(stamps, "The stroke made no stamp")
+        camera = Gf.Matrix4d(self._viewport_api.transform).ExtractTranslation()
+        # A layer lying less than half a stamp spacing above a surface does not hide it from the brush.
+        tolerance = _BRUSH_SETTINGS["stamp_spacing"] / 2
+        cache = MeshSurfaceCache(lambda: self._stage)
+        try:
+            for mesh_path, center in stamps:
+                offset = center - camera
+                hit = cache.raycast(mesh_path, camera, offset.GetNormalized())
+                if hit is not None:
+                    self.assertGreaterEqual(
+                        hit.distance,
+                        offset.GetLength() - tolerance,
+                        f"The stamp at {center} on {mesh_path} is hidden from the camera by its own mesh",
+                    )
+        finally:
+            cache.destroy()
 
     def __scatter_placements(self, prototype_path: str | None = None) -> list[Usd.Prim]:
         # Scattered clumps are the referenced children of the marked containers directly under a prototype.

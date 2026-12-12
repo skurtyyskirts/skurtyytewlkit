@@ -43,11 +43,12 @@ from .placement import (
     generate_stamp,
     placement_pool,
     remove_placements,
+    scene_scatter_cost,
     snapshot_prims,
     to_world_points,
 )
 from .sampling import PaddingIndex, stage_meters_per_unit, stamp_rng
-from .settings import ScatterAssetEntry, ScatterBrushSettings, UpAxis, stroke_prim_limit
+from .settings import ScatterAssetEntry, ScatterBrushSettings, UpAxis, scene_prim_room, stroke_prim_limit
 
 if TYPE_CHECKING:
     from omni.flux.utils.common.interactive_usd_notices import InteractionToken
@@ -74,6 +75,10 @@ _STAMP_TIME_BUDGET = 0.008
 _END_DRAIN_BUDGET = 1.0
 # Stamp centres along a segment projected onto the mesh in one query rather than one query each.
 _PROJECTION_BATCH = 32
+# Fraction of the stamp spacing by which the target mesh may stand in front of a walked stamp, seen from the view
+# point, without hiding it. A decal or a second layer of a capture lies that close above the surface it covers, while
+# what a walk must not stamp, such as the faces below the edge of a deck, stands whole stamp spacings behind it.
+_HIDDEN_DEPTH_FRACTION = 0.5
 # Clock the time budget is measured with; tests replace it to decide when a budget runs out.
 _clock = time.perf_counter
 
@@ -103,13 +108,15 @@ class StrokeSession:
 
     ``begin`` opens a USD notice interaction and stamps at the first sample. ``update`` walks the segment from the
     previous sample in steps of ``stamp_spacing`` (carrying the remainder to the next call) and stamps at every step
-    that projects onto the target mesh; a change of target restarts the segment at the new sample. ``end`` commits a
-    single ``ScatterStrokeCommand`` covering everything the stroke authored or removed and closes the interaction.
+    that projects onto the target mesh where the view point sees it; a change of target restarts the segment at the
+    new sample. ``end`` commits a single ``ScatterStrokeCommand`` covering everything the stroke authored or removed
+    and closes the interaction.
     Placements are written to the edit layer as soon as they are generated so the viewport updates while the mouse
     moves; the command's first ``do()`` is therefore a no-op.
 
-    A paint stroke stops adding placements once what it authored renders ``stroke_prim_limit`` prims, and ``end``
-    catches up for at most ``_END_DRAIN_BUDGET``; :attr:`limit_reached` and :attr:`cut_short` report either.
+    A paint stroke stops adding placements once what it authored renders ``stroke_prim_limit`` prims, or once the
+    scatter on the stage adds up to ``scene_prim_limit``, whichever leaves it less room, and ``end`` catches up for at
+    most ``_END_DRAIN_BUDGET``; :attr:`limit_reached`, :attr:`scene_limited` and :attr:`cut_short` report which.
 
     Each stamp draws its randomness from ``stamp_rng(seed, stroke_index, stamp_index)`` so a stroke is reproducible.
     """
@@ -157,6 +164,9 @@ class StrokeSession:
         self._interaction_token: InteractionToken | None = None
         self._padding_index: PaddingIndex | None = None
         self._materials: dict[str, list[dict[str, Any]]] = {}
+        # One template placement per asset, kept for the whole stroke: the materials payload does not change while
+        # it runs, and a stamp holds too few placements of any one asset for a template to pay for itself.
+        self._templates: dict[tuple[str, bool], Sdf.Layer] = {}
         # Padding and erasing are measured in the world, where a prototype stands once per instance. What the stroke
         # knows of a prototype is therefore kept per instance it reached the prototype through, as (prototype,
         # instance) keys: a stroke that crosses from one instance of a mesh to the next would otherwise measure the
@@ -173,6 +183,10 @@ class StrokeSession:
         self._records: list[PlacementRecord] = []
         self._rendered_prims = 0
         self._prim_limit = stroke_prim_limit(settings.prim_budget)
+        # What the scatter already on the stage rendered when the stroke began, and whether the room that left under
+        # the scene limit is smaller than the stroke's own limit. Measured in begin(): it takes the stage.
+        self._scene_prims_at_start = 0
+        self._scene_limited = False
         self._limit_reached = False
         # Prototypes the stroke went over without room for one placement on them, with their instance counts.
         self._blocked: dict[Sdf.Path, int] = {}
@@ -237,7 +251,11 @@ class StrokeSession:
 
     @property
     def prim_limit(self) -> int:
-        """Rendered prims at which the stroke stops adding placements."""
+        """Rendered prims at which the stroke stops adding placements.
+
+        The stroke's own limit, or what the stage had left under the scene limit when that is less, which is only
+        known once ``begin`` has run.
+        """
         return self._prim_limit
 
     @property
@@ -247,6 +265,20 @@ class StrokeSession:
         Always False for an erase stroke, which only removes.
         """
         return self._limit_reached
+
+    @property
+    def scene_limited(self) -> bool:
+        """Whether :attr:`prim_limit` is what the stage had left under ``scene_prim_limit`` when the stroke began.
+
+        False while the stroke's own limit is the smaller of the two, and always False for an erase stroke. A caller
+        reporting a stopped stroke uses this to name the setting that would let it paint more.
+        """
+        return self._scene_limited
+
+    @property
+    def scene_rendered_prims(self) -> int:
+        """Prims all the scatter on the stage renders now: what it rendered when the stroke began plus the stroke."""
+        return self._scene_prims_at_start + self._rendered_prims
 
     @property
     def blocked_prototypes(self) -> Mapping[Sdf.Path, int]:
@@ -304,6 +336,14 @@ class StrokeSession:
         self._materials = build_materials_payload(self._layer, self._assets) if self._settings.assign_textures else {}
         if self._erase:
             self._eraser = InstancedEraser(self._layer)
+        else:
+            # Counted once for the whole stroke: the count walks every prototype of the capture, and nothing but
+            # this stroke adds scatter while it runs. An erase only removes, so the scene limit is not its concern.
+            self._scene_prims_at_start = scene_scatter_cost(stage).rendered_prims
+            scene_room = scene_prim_room(self._scene_prims_at_start, self._settings.scene_prim_limit)
+            if scene_room < self._prim_limit:
+                self._prim_limit = scene_room
+                self._scene_limited = True
         self._interaction_token = begin_interaction(stage)
         self._active = True
         self._current_prototype = target.prototype_root
@@ -425,8 +465,10 @@ class StrokeSession:
     def _walk_towards(self, received: _ReceivedSample, deadline: float) -> bool:
         """Stamp every ``stamp_spacing`` from where the walk stands to a sample, until done or out of time.
 
-        The stamp centres are projected onto the mesh in batches. When time runs out the walk stands on the last stamp
-        it made, so the next call carries on from there. The walk also stops where the stroke reaches its prim limit.
+        The stamp centres are projected onto the mesh in batches, and a centre the view point cannot see is skipped
+        like one that does not project (see :meth:`_hidden_from_view`). When time runs out the walk stands on the last
+        stamp it made, so the next call carries on from there. The walk also stops where the stroke reaches its prim
+        limit.
 
         Returns:
             Whether the sample was reached.
@@ -453,7 +495,7 @@ class StrokeSession:
             batch = points[batch_start : batch_start + _PROJECTION_BATCH]
             centers = self._cache.closest_samples(target.mesh_path, batch, self._settings.radius)
             for step, center in enumerate(centers, start=batch_start):
-                if center is not None:
+                if center is not None and not self._hidden_from_view(target, center):
                     self._stamp(target, center, heading_world)
                     if self._limit_reached:
                         return False
@@ -464,6 +506,36 @@ class StrokeSession:
         self._distance_since_stamp = max(0.0, length - float(offsets[-1]))
         self._previous_position = end
         return True
+
+    def _hidden_from_view(self, target: ScatterTarget, center: SurfaceSample) -> bool:
+        """Return whether the target mesh stands between the view point and a stamp centre the walk projected.
+
+        A walk runs straight from one sample to the next. When the cursor goes over the edge of a surface and the next
+        pick lands on one far below it, as from a deck to the floor beneath it, that line runs through the air beside
+        the edge however slowly the cursor moves, and its centres snap onto faces no pick reached, such as those under
+        the deck, which the camera cannot see. Only the target mesh is tested, as it alone decides what the stroke
+        paints. Without a view point nothing is hidden.
+
+        Args:
+            target: Target the walk paints on.
+            center: Projected stamp centre.
+
+        Returns:
+            Whether the target mesh stands more than ``_HIDDEN_DEPTH_FRACTION`` of a stamp spacing in front of the
+            centre, seen from the view point.
+        """
+        view_point = self._view_point
+        if view_point is None:
+            return False
+        offset = np.asarray(center.position, dtype=np.float64) - np.array(view_point, dtype=np.float64)
+        distance = float(np.linalg.norm(offset))
+        if distance <= 0.0:
+            return False
+        direction = offset / distance
+        hit = self._cache.raycast(
+            target.mesh_path, view_point, Gf.Vec3d(float(direction[0]), float(direction[1]), float(direction[2]))
+        )
+        return hit is not None and hit.distance < distance - _HIDDEN_DEPTH_FRACTION * self._settings.stamp_spacing
 
     def _stamp(self, target: ScatterTarget, center: SurfaceSample, heading_world: Gf.Vec3d | None) -> None:
         """Place or erase one stamp centered on a surface sample."""
@@ -489,7 +561,12 @@ class StrokeSession:
         """
         room = self._placements_left(target)
         if room <= 0:
-            self._blocked[target.prototype_root] = max(target.instance_count, 1)
+            if self._prim_limit <= self._rendered_prims:
+                # Not one more prim fits on any mesh, which only a stage already at its scene limit makes true
+                # before the stroke has placed anything: that is the stroke at its limit, not a mesh it must skip.
+                self._limit_reached = True
+            else:
+                self._blocked[target.prototype_root] = max(target.instance_count, 1)
             return
         if self._settings.padding > 0.0:
             # Only the padding check reads the index, so with no padding the placements already on the prototype
@@ -515,7 +592,7 @@ class StrokeSession:
         if not records:
             return
         try:
-            author_placements(self._layer, records, self._materials)
+            author_placements(self._layer, records, self._materials, self._templates)
         except Exception:
             # Whatever was authored before the failure is in the layer, so it has to be in the command as well, or
             # undoing the stroke would leave it behind.

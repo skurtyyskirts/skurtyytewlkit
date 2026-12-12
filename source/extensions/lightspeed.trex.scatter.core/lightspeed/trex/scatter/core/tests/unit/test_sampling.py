@@ -1039,6 +1039,52 @@ class TestSamplingFunctions(omni.kit.test.AsyncTestCase):
                 # Assert
                 self.assertAlmostEqual(result, expected, places=5)
 
+    async def test_parent_uniform_scale_of_a_very_small_instance_returns_its_scale_not_one(self):
+        # Arrange - a game that authors its meshes a thousand times too large scales its instances down to match
+        matrix = Gf.Matrix4d().SetScale(Gf.Vec3d(0.0005, 0.0005, 0.0005))
+
+        # Act
+        result = sampling.parent_uniform_scale(matrix)
+
+        # Assert
+        self.assertAlmostEqual(result / 0.0005, 1.0, places=9)
+
+    async def test_asset_chooser_draws_the_asset_a_weighted_numpy_choice_draws_from_the_same_generator(self):
+        # Arrange - every placement painted so far was chosen by numpy, so a seed has to keep choosing the same
+        assets = [
+            ScatterAssetEntry(path="a.usd", weight=3.0),
+            ScatterAssetEntry(path="off.usd", weight=5.0, enabled=False),
+            ScatterAssetEntry(path="b.usd", weight=0.25),
+            ScatterAssetEntry(path="none.usd", weight=0.0),
+            ScatterAssetEntry(path="c.usd", weight=1.7),
+        ]
+        candidates = [asset for asset in assets if asset.enabled and asset.weight > 0.0]
+        weights = np.array([asset.weight for asset in candidates])
+        reference = np.random.default_rng(11)
+        expected = [candidates[int(reference.choice(len(candidates), p=weights / weights.sum()))] for _ in range(2000)]
+        rng = np.random.default_rng(11)
+        chooser = sampling.AssetChooser(assets)
+
+        # Act
+        chosen = [chooser.choose(rng) for _ in range(2000)]
+
+        # Assert - the same assets, and the generator left where numpy would have left it
+        self.assertEqual([asset.path for asset in chosen], [asset.path for asset in expected])
+        self.assertEqual(rng.random(), reference.random())
+
+    async def test_asset_chooser_with_nothing_to_choose_returns_none_without_drawing(self):
+        # Arrange
+        rng = np.random.default_rng(5)
+        untouched = np.random.default_rng(5)
+        chooser = sampling.AssetChooser([ScatterAssetEntry(path="off.usd", enabled=False)])
+
+        # Act
+        chosen = chooser.choose(rng)
+
+        # Assert
+        self.assertIsNone(chosen)
+        self.assertEqual(rng.random(), untouched.random())
+
     async def test_compose_parent_space_transform_with_scaled_parent_divides_authored_scale_by_parent_scale(self):
         # Arrange
         stage = Usd.Stage.CreateInMemory()

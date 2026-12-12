@@ -17,6 +17,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Fixed
 - Showed the viewport in the scatter brush E2E setup, since the viewport now starts its renderer only once shown.
 - The scatter move gizmo now commits a drag that is still open when it hides, for example when the brush is armed, or when a drag begins again without having ended, so the live edit and the USD notice interaction are never left open for the rest of the session; cancelling with no drag open leaves the turn readout alone; and while a drag or a live edit is open it no longer reads every placement to find the pivot at each step, moving to the patch once the edit ends.
+- The scatter brush E2E stroke from the selected floor's deck to the wall no longer expects every clump on the deck: past the deck's edge the drag runs down the deck's front face and over the floor far below, both part of the selected mesh. The cross-mesh strokes now check instead that every stamp lies where the camera sees the mesh it paints.
+- The scatter brush now says why a press starts no stroke when the anchor set in Target is not a mesh of the open scene, or when every enabled asset of the palette belongs to another project, and it names the Scene Limit, not the Prim Budget, when the scene rather than the stroke is what is full. A stroke still open when its stage closes is committed, and the tool forgets what its cursor was over, so a hover of the scene before cannot start a stroke in the next one.
 
 ## [1.8.8]
 ### Changed

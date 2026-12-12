@@ -33,6 +33,9 @@ from lightspeed.trex.scatter.core.constants import (
     PLACEMENT_PREFIX,
     SCATTER_ASSET_ATTR,
     SCATTER_BRUSH_ID_ATTR,
+    SCATTER_KEY_ATTR,
+    SCATTER_ORIGIN_ATTR,
+    SCATTER_TRANSFORM_KEY_ATTR,
 )
 from lightspeed.trex.scatter.core.geometry import MeshSurfaceCache, SurfaceSample
 from lightspeed.trex.scatter.core.placement import (
@@ -55,6 +58,7 @@ from lightspeed.trex.scatter.core.placement import (
     scene_scatter_cost,
     snapshot_prims,
     to_world_points,
+    transform_key,
 )
 from lightspeed.trex.scatter.core.sampling import PaddingIndex
 from lightspeed.trex.scatter.core.settings import (
@@ -890,6 +894,32 @@ class TestPlacementFunctions(omni.kit.test.AsyncTestCase):
             self.assertTrue(np.all(world >= geometry.bbox_min - 1e-3), msg=f"{world} below {geometry.bbox_min}")
             self.assertTrue(np.all(world <= geometry.bbox_max + 1e-3), msg=f"{world} above {geometry.bbox_max}")
 
+    async def test_generate_flood_told_how_many_records_to_keep_returns_the_first_of_those_it_would_draw(self):
+        # Arrange - a flood held back by a prim limit draws more samples than it keeps, since some are rejected
+        every_record = self._flood(20)
+
+        # Act
+        kept = generate_flood(
+            self._cache,
+            self._target,
+            self._settings,
+            self._assets,
+            np.random.default_rng(42),
+            PaddingIndex(1.0),
+            UpAxis.Z,
+            1.0,
+            self._layer,
+            20,
+            max_records=7,
+        )
+
+        # Assert - exactly the head of the whole draw, so stopping early changes nothing but the work done
+        self.assertEqual(len(kept), 7)
+        self.assertEqual(
+            [(record.translate, record.rotate_xyz, record.scale, record.key) for record in kept],
+            [(record.translate, record.rotate_xyz, record.scale, record.key) for record in every_record[:7]],
+        )
+
     async def test_generate_flood_large_radius_yields_single_record(self):
         # Arrange
         settings = self._settings.model_copy(update={"radius": 10000.0})
@@ -1065,6 +1095,67 @@ class TestPlacementFunctions(omni.kit.test.AsyncTestCase):
         # Assert
         held = self._layer.GetPrimAtPath(shader_path).attributes["inputs:diffuse_texture"].default
         self.assertEqual(held.path, "./mine.dds")
+
+    async def test_author_placements_of_one_asset_gives_every_placement_its_own_values_and_texture_inputs(self):
+        # Arrange - three placements of one asset: two record a surface of different lengths, one records none
+        with_heading = dataclasses.replace(
+            _make_record("s_000000000001", self._asset_a, translate=(1.0, 2.0, 3.0)),
+            origin=(1.0, 2.0, 3.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0),
+            key=11,
+        )
+        without_heading = dataclasses.replace(
+            _make_record("s_000000000002", self._asset_a, translate=(4.0, 5.0, 6.0)),
+            origin=(4.0, 5.0, 6.0, 0.0, 1.0, 0.0),
+            rotate_xyz=(10.0, 20.0, 30.0),
+            scale=(0.5, 0.5, 0.5),
+            key=22,
+        )
+        without_origin = dataclasses.replace(
+            _make_record("s_000000000003", self._asset_a, translate=(7.0, 8.0, 9.0)), key=33
+        )
+        records = [with_heading, without_heading, without_origin]
+
+        # Act
+        author_placements(self._layer, records, {self._asset_a: [_material_override(encoding=2)]})
+
+        # Assert
+        for record in records:
+            with self.subTest(title=record.prim_name):
+                spec = self._layer.GetPrimAtPath(record.prim_path)
+                attributes = spec.attributes
+                self.assertEqual(tuple(attributes["xformOp:translate"].default), record.translate)
+                self.assertEqual(tuple(attributes["xformOp:rotateXYZ"].default), record.rotate_xyz)
+                self.assertEqual(tuple(attributes["xformOp:scale"].default), record.scale)
+                self.assertEqual(attributes[SCATTER_KEY_ATTR].default, record.key)
+                self.assertEqual(
+                    attributes[SCATTER_TRANSFORM_KEY_ATTR].default,
+                    transform_key(record.translate, record.rotate_xyz, record.scale),
+                )
+                recorded = attributes.get(SCATTER_ORIGIN_ATTR)
+                self.assertEqual(() if recorded is None else tuple(recorded.default), record.origin)
+                self.assertEqual(spec.referenceList.prependedItems[0].assetPath, self._asset_a)
+                shader = self._layer.GetPrimAtPath(f"{record.prim_path}/XForms/Looks/brick/Shader")
+                self.assertEqual(
+                    shader.attributes["inputs:diffuse_texture"].default.path, "./textures/brick.a.rtex.dds"
+                )
+                self.assertEqual(shader.attributes["inputs:encoding"].default, 2)
+
+    async def test_author_placements_given_templates_builds_one_per_asset_however_many_calls_author_it(self):
+        # Arrange - a stroke authors stamp by stamp, a placement or two at a time
+        templates: dict = {}
+        first = _make_record("s_000000000001", self._asset_a, translate=(1.0, 2.0, 3.0))
+        second = _make_record("s_000000000002", self._asset_a, translate=(4.0, 5.0, 6.0))
+        author_placements(self._layer, [first], None, templates)
+        built_by_the_first_call = dict(templates)
+
+        # Act
+        author_placements(self._layer, [second], None, templates)
+
+        # Assert - nothing new was built, and the second placement still has its own values
+        self.assertEqual(len(built_by_the_first_call), 1)
+        self.assertEqual(templates, built_by_the_first_call)
+        spec = self._layer.GetPrimAtPath(second.prim_path)
+        self.assertEqual(tuple(spec.attributes["xformOp:translate"].default), second.translate)
 
     async def test_author_placements_with_materials_for_another_asset_authors_nothing(self):
         # Arrange

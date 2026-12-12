@@ -22,6 +22,7 @@ __all__ = [
     "LIVE_EDIT_SOFT_LIMIT",
     "RANGE_PAIRS",
     "REAPPLIABLE_FIELDS",
+    "SCENE_WARNING_FRACTION",
     "SETTINGS_VERSION",
     "ApplyTo",
     "EraseScope",
@@ -37,6 +38,8 @@ __all__ = [
     "load_assets_from_carb",
     "prim_budget_status",
     "save_assets_to_carb",
+    "scene_prim_room",
+    "scene_prim_status",
     "stroke_prim_limit",
 ]
 
@@ -171,6 +174,13 @@ class ScatterAssetEntry(BaseModel):
     asset was measured, and the height has to follow without re-opening the file.
     """
 
+    measured_hash: str = ""
+    """The asset's ingestion ``base_hash`` when ``natural_extent`` was measured, or empty when it had none.
+
+    An asset ingested again can hold another mesh or another unit scale under the same path, so a measurement is
+    only trusted while the file still records the hash it was taken at.
+    """
+
     texture_source: str = ""
     """A texture the user picked for this asset, whose siblings drive resolution instead of auto-detection."""
 
@@ -188,6 +198,9 @@ ALERT_BUDGET_MULTIPLE = 5
 
 The alert is also where a stroke or a flood stops adding placements: see :func:`stroke_prim_limit`.
 """
+
+SCENE_WARNING_FRACTION = 0.8
+"""Share of the scene limit from which the scene total is shown as a warning: the last stroke or two before it."""
 
 LIVE_EDIT_SOFT_LIMIT = 2000
 """Placements above which a live edit waits for the edit to finish instead of following every drag step.
@@ -354,6 +367,17 @@ class ScatterBrushSettings(BaseModel):
     the budget raises that limit with it.
     """
 
+    scene_prim_limit: int = Field(250000, ge=1, le=1000000)
+    """Rendered prims all the scatter on a stage may add up to; nothing is added once the stage holds that many.
+
+    The stroke limit stops one action, and nothing stopped the next one from adding as much again, so a field of
+    grass grew to whatever the artist kept painting. The Toolkit composes every placement as prims of its own,
+    instanced or not, which measured 20 to 30 KB of memory each for a grass clump: a million of them is more than a
+    workstation has to give. A stroke or a flood is therefore given the smaller of its own limit and what the stage
+    has left under this one. Erasing is never limited. The bound stops at one million because past it the Toolkit
+    cannot open what it authored.
+    """
+
     # Materials
     assign_textures: bool = True
 
@@ -391,10 +415,13 @@ class ScatterBrushSettings(BaseModel):
 
         Data saved before ``SETTINGS_VERSION`` 2 adopts the defaults that version introduced, painting on the
         selection with assets standing straight up, once: everything else it holds is kept, and once saved again it
-        carries the current version, so a brush switched back to All afterwards stays on All.
+        carries the current version, so a brush switched back to All afterwards stays on All. A version that cannot
+        be read as a number, as a preset edited by hand can hold, counts as data from before versioning.
         """
         values = dict(data)
-        if int(values.get("settings_version", 1)) < 2:
+        version = values.get("settings_version", 1)
+        # Checked rather than left to raise: a preset is loaded behind handlers that only expect a validation error.
+        if not _readable_version(version) or int(version) < 2:
             values.update(apply_to=ApplyTo.SELECTED, conform_to_surface=False)
         values["settings_version"] = SETTINGS_VERSION
         return cls.model_validate(values)
@@ -439,8 +466,8 @@ class ScatterBrushSettings(BaseModel):
         if not isinstance(data, dict):
             carb.log_warn(f"{_LOG_PREFIX} Ignoring persisted brush settings that are not a JSON object")
             return cls()
-        # The version is read before validation by ``from_json_dict``, so an unreadable one would raise out of it
-        # rather than being reported as a failing field.
+        # ``from_json_dict`` reads an unreadable version as data from before versioning without saying so; dropping it
+        # here is what gets it named in the warning below with the other values that were reset.
         dropped = set() if _readable_version(data.get("settings_version", 1)) else {"settings_version"}
         try:
             recovered = cls.from_json_dict({name: value for name, value in data.items() if name not in dropped})
@@ -493,6 +520,37 @@ def stroke_prim_limit(budget: int) -> int:
         ``ALERT_BUDGET_MULTIPLE`` times the budget.
     """
     return budget * ALERT_BUDGET_MULTIPLE
+
+
+def scene_prim_room(scene_rendered_prims: int, limit: int) -> int:
+    """Return how many more rendered prims the scatter on a stage may grow by.
+
+    Args:
+        scene_rendered_prims: Prims the scatter already on the stage renders, from ``scene_scatter_cost``.
+        limit: ``scene_prim_limit`` of the brush settings.
+
+    Returns:
+        What is left under the limit; 0 for a stage at or past it, such as one painted before the limit existed.
+    """
+    return max(0, limit - scene_rendered_prims)
+
+
+def scene_prim_status(scene_rendered_prims: int, limit: int) -> PrimBudgetStatus:
+    """Classify what the scatter on a stage renders against the scene limit.
+
+    Args:
+        scene_rendered_prims: Prims the scatter already on the stage renders.
+        limit: ``scene_prim_limit`` of the brush settings.
+
+    Returns:
+        ``ALERT`` once nothing more can be added, ``WARNING`` from ``SCENE_WARNING_FRACTION`` of the limit upward,
+        so the artist sees the end coming before a stroke is cut, and ``OK`` below that.
+    """
+    if scene_rendered_prims >= limit:
+        return PrimBudgetStatus.ALERT
+    if scene_rendered_prims >= limit * SCENE_WARNING_FRACTION:
+        return PrimBudgetStatus.WARNING
+    return PrimBudgetStatus.OK
 
 
 def save_assets_to_carb(assets: Sequence[ScatterAssetEntry], settings: carb.settings.ISettings | None = None) -> None:

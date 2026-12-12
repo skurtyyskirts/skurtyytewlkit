@@ -21,6 +21,7 @@ __all__ = [
     "asset_comparison_key",
     "asset_crate_supported",
     "asset_default_prim_name",
+    "asset_in_project",
     "list_ingested_models",
     "normalize_asset_path",
     "read_asset_meters_per_unit",
@@ -35,6 +36,7 @@ import os
 from pathlib import PurePosixPath
 
 import carb
+import omni.client
 import omni.usd
 from lightspeed.common import constants as common_constants
 from lightspeed.trex.asset_replacements.core.shared import Setup as AssetReplacementsCore
@@ -124,6 +126,69 @@ def asset_comparison_key(path: str) -> str:
         The comparison key.
     """
     return os.path.normcase(os.path.normpath(normalize_asset_path(path)))
+
+
+def asset_in_project(stage: Usd.Stage | None, path: str) -> bool:
+    """Return whether an asset file belongs to the project a stage is open on.
+
+    The project is the folder that holds the stage's root layer, without its dependencies sub-folder: the test
+    ``AssetReplacementsCore.asset_is_in_project_dir`` applies when an asset is added. The brush palette is kept from
+    one project to the next, and painting with an asset of another project authors a reference that leads out of
+    the open one.
+
+    Args:
+        stage: Stage of the open project, or None when no stage is open.
+        path: Absolute path or URL of the asset.
+
+    Returns:
+        True when the asset lies inside the project folder and outside its dependencies sub-folder. Also True
+        without a stage, or with a root layer that was never saved: there is then no project to be outside of.
+    """
+    root_layer = stage.GetRootLayer() if stage is not None else None
+    if root_layer is None or root_layer.anonymous:
+        return True
+    # Both locations go through the same key, and the folder is cut from the root layer's own, so that nothing but
+    # the location itself can make the two differ.
+    project_folder = _location_key(root_layer.identifier).rpartition("/")[0]
+    asset = _location_key(path)
+    inside = _inside_folder(asset, project_folder)
+    if inside is not None:
+        return inside
+    # Outside as spelled, which a junction can make of a file that is inside: the project wizard links the project
+    # folder into the game's mods folder, so the project can be opened through one spelling while the palette
+    # stored the other, and the brush would then refuse every asset of its own project. Compared again where both
+    # really are. The dependencies folder was already judged as spelled above; followed, it leads to the game's
+    # folder, which on some layouts is where the project itself really is.
+    real_folder, real_asset = _real_location(project_folder), _real_location(asset)
+    if (real_folder, real_asset) == (project_folder, asset):
+        return False
+    return bool(_inside_folder(real_asset, real_folder))
+
+
+def _inside_folder(asset: str, project_folder: str) -> bool | None:
+    """Return whether a location key lies in a project folder, or None when it lies outside it altogether.
+
+    False is the dependencies sub-folder. Compared a whole folder name at a time, so a project in ``C:/proj`` does
+    not claim ``C:/proj2/rock.usd``.
+    """
+    if not asset.startswith(f"{project_folder}/"):
+        return None
+    return not asset.startswith(f"{project_folder}/{common_constants.REMIX_DEPENDENCIES_FOLDER.lower()}/")
+
+
+def _real_location(location: str) -> str:
+    """Return a location key with every junction and link in it followed.
+
+    Returns:
+        The key of where the file really is, or ``location`` itself when it is not a local file or cannot be read.
+    """
+    if "://" in location and not location.startswith("file:"):
+        return location
+    local = location[len("file:") :].lstrip("/") if location.startswith("file:") else location
+    try:
+        return os.path.realpath(local).replace("\\", "/").rstrip("/").lower()
+    except (OSError, ValueError):
+        return location
 
 
 def read_authored_asset_up_axis(path: str) -> UpAxis | None:
@@ -243,6 +308,11 @@ def asset_default_prim_name(path: str) -> str | None:
     if layer is None or not layer.HasDefaultPrim():
         return None
     return str(layer.defaultPrim) or None
+
+
+def _location_key(url: str) -> str:
+    """Return a file location in the form two of them are compared in: normalized, lower case, forward slashes."""
+    return omni.client.normalize_url(str(url)).replace("\\", "/").rstrip("/").lower()
 
 
 def _nearest_remix_ref_prim(prim: Usd.Prim) -> Usd.Prim | None:

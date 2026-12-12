@@ -47,6 +47,7 @@ from lightspeed.trex.scatter.core import (
     StrokeSession,
     SurfaceHit,
     SurfaceSample,
+    TargetMode,
     camera_ray_from_ndc,
     get_scatter_brush_controller,
     prim_budget_status,
@@ -56,6 +57,7 @@ from lightspeed.trex.scatter.core import (
     stage_up_axis,
     tangent_basis,
     up_axis_vector,
+    validated_anchor_prototype,
 )
 from lightspeed.ui_scene.light_manipulator.gesture import disable_other_drag_gestures
 from omni.kit.notification_manager import NotificationStatus, post_notification
@@ -77,6 +79,10 @@ _TOOLTIP = (
 )
 _NO_ASSETS_MESSAGE = "Add at least one ingested asset to the scatter brush"
 _NO_SELECTION_MESSAGE = "Select the mesh to paint on, or set Target > Apply To to All to paint on any mesh"
+_NO_ANCHOR_MESSAGE = (
+    "The anchor mesh set in Target is not in this scene, so there is nothing to paint under. Select a mesh and press "
+    "Use Selection to set a new anchor, or set Target > Target Mode to Hit Surface"
+)
 _NOTHING_PAINTED_MESSAGE = (
     "The stroke painted nothing: the surface under it may already be filled at this Padding or be steeper than Max "
     "Surface Angle, or Density or Strength may be too low to place anything along a stroke this short"
@@ -89,6 +95,19 @@ _LIMIT_BLOCKED_MESSAGE = (
     "Nothing was painted on {name}: one placement on it renders on {count:,} instances, more than this stroke could "
     "still add under its limit of {limit:,} rendered prims. Raise Target > Prim Budget to paint on this mesh"
 )
+_SCENE_LIMIT_REACHED_MESSAGE = (
+    "The stroke stopped because the scene is at its limit of {limit:,} rendered scatter prims. Erase scatter the "
+    "scene can do without, or raise Target > Scene Limit to allow more"
+)
+_SCENE_FULL_MESSAGE = (
+    "Nothing was painted: the scene already holds {total:,} rendered scatter prims and its limit is {limit:,}. Erase "
+    "scatter the scene can do without, or raise Target > Scene Limit to allow more"
+)
+_SCENE_LIMIT_BLOCKED_MESSAGE = (
+    "Nothing was painted on {name}: one placement on it renders on {count:,} instances, more than the {limit:,} "
+    "rendered prims the scene has left under its limit. Erase scatter the scene can do without, or raise Target > "
+    "Scene Limit to paint on this mesh"
+)
 _CUT_SHORT_MESSAGE = (
     "The stroke ended before the brush caught up with the cursor, so the end of the path was left as it was. Keep "
     "the mouse button held until the brush has caught up, or lower Brush > Density or raise Brush > Spacing so a "
@@ -99,6 +118,7 @@ _FAILED_MESSAGE = (
     "it was. What it had painted is kept as one undo step; the log has the error"
 )
 _HOVER_SUBSCRIPTION_NAME = "ScatterBrushHover"
+_STAGE_SUBSCRIPTION_NAME = "ScatterBrushStage"
 
 _PAINT_COLOR = (0.25, 0.9, 0.35, 1.0)
 _ERASE_COLOR = (0.95, 0.3, 0.25, 1.0)
@@ -112,6 +132,8 @@ _COUNTER_TEXT_SIZE = 16
 _CATCHING_UP_SUFFIX = "(catching up)"
 # Appended to the stroke counter once the stroke has reached its prim limit and places nothing more.
 _LIMIT_REACHED_SUFFIX = "(limit reached)"
+# Appended instead once the stroke has used up what the scene had left under its own limit.
+_SCENE_LIMIT_SUFFIX = "(scene limit reached)"
 # Appended while the cursor is on a mesh one placement on which renders more than the stroke has room left for.
 _LIMIT_BLOCKED_SUFFIX = "(too many instances here)"
 _BUDGET_COLORS = {
@@ -386,6 +408,14 @@ class ScatterBrushTool:
         controller = get_scatter_brush_controller()
         self._mode_subscription = controller.subscribe_mode_changed(self._on_mode_changed)
         self._settings_subscription = controller.subscribe_settings_changed(self._on_settings_changed)
+        usd_context = omni.usd.get_context(self._usd_context_name)
+        self._stage_subscription = (
+            None
+            if usd_context is None
+            else usd_context.get_stage_event_stream().create_subscription_to_pop(
+                self._on_stage_event, name=_STAGE_SUBSCRIPTION_NAME
+            )
+        )
         self._refresh_enabled()
 
     @property
@@ -423,6 +453,7 @@ class ScatterBrushTool:
         self._wheel_subscription = None
         self._mode_subscription = None
         self._settings_subscription = None
+        self._stage_subscription = None
         self._enabled = False
         if self._picker is not None:
             self._picker.cancel()
@@ -486,6 +517,31 @@ class ScatterBrushTool:
 
     def _on_settings_changed(self, _settings: ScatterBrushSettings) -> None:
         """Re-pick on the next frame so the cursor reflects the new radius and target settings."""
+        self._force_pick = True
+
+    def _on_stage_event(self, event) -> None:
+        """End what belongs to a stage that is closing, and start clean on the one that has just opened.
+
+        A stroke still open is committed while its stage is there to commit it to. What the cursor was last over, the
+        meshes the selection named and the pick in flight all name prims of the stage that is going: captures of one
+        game share their prim paths, so kept, they would read as a surface of the next scene to the first press in
+        it. Which meshes were already reported as replicating is forgotten too, since that is said once per scene.
+
+        Args:
+            event: Stage event of the tool's USD context.
+        """
+        if event.type not in (int(omni.usd.StageEventType.CLOSING), int(omni.usd.StageEventType.OPENED)):
+            return
+        self._end_stroke()
+        if self._picker is not None:
+            self._picker.cancel()
+        self._hide_cursor()
+        self._last_pick_ndc = None
+        self._last_pick_camera = None
+        self._selection_key = None
+        self._selection_meshes = []
+        self._warned_prototypes.clear()
+        self._notified_messages.clear()
         self._force_pick = True
 
     def _on_toggle_hotkey(self) -> None:
@@ -649,18 +705,37 @@ class ScatterBrushTool:
             return
         controller = get_scatter_brush_controller()
         erase = controller.mode == ScatterMode.ERASE or _any_key_down(_SHIFT_KEYS)
-        if not erase and not controller.enabled_assets():
-            controller.post_status(_NO_ASSETS_MESSAGE, True)
-            return
-        if controller.settings.apply_to == ApplyTo.SELECTED and not self._selected_meshes(stage):
+        if not erase:
+            if not controller.enabled_assets():
+                controller.post_status(_NO_ASSETS_MESSAGE, True)
+                return
+            # The palette is kept between projects, so it can hold assets of the one that was open before. Painted,
+            # they would be referenced from outside this project and lost when the mod is packaged, so they are left
+            # out and named; with nothing else enabled there is nothing to paint with.
+            controller.report_foreign_assets(self._usd_context_name)
+            if not controller.paintable_assets(self._usd_context_name):
+                return
+        settings = controller.settings
+        if settings.apply_to == ApplyTo.SELECTED and not self._selected_meshes(stage):
             controller.post_status(_NO_SELECTION_MESSAGE, True)
+            return
+        if (
+            settings.target_mode == TargetMode.ANCHOR
+            and validated_anchor_prototype(stage, settings.anchor_prototype_path) is None
+        ):
+            # The anchor is a persisted setting too. One that names a mesh of another scene resolves to nothing, and
+            # without this the cursor simply never appeared and a press did nothing, with no word as to why.
+            controller.post_status(_NO_ANCHOR_MESSAGE, True)
             return
         self._end_stroke()
         seed, stroke_index = controller.next_stroke()
+        # Taken after next_stroke(), which is what resolves the textures and the measurements the stroke paints with.
+        # An erase keeps the whole palette: it only reads it to know which placements the brush's own assets made.
+        assets = controller.assets if erase else controller.paintable_assets(self._usd_context_name)
         self._session = StrokeSession(
             self._usd_context_name,
             controller.settings,
-            controller.assets,
+            assets,
             self._cache,
             erase,
             stage_up_axis(stage),
@@ -760,13 +835,18 @@ class ScatterBrushTool:
         else:
             summary = ""
         blocked = session.blocked_prototypes
+        # A stroke the scene limit stopped names that limit: raising the stroke's own budget would change nothing.
+        scene_limit = session.settings.scene_prim_limit
         if session.failed:
             reason = message = _FAILED_MESSAGE
+        elif session.limit_reached and session.scene_limited:
+            reason = _SCENE_LIMIT_REACHED_MESSAGE if count else _SCENE_FULL_MESSAGE
+            message = reason.format(total=session.scene_rendered_prims, limit=scene_limit)
         elif session.limit_reached:
             reason = _LIMIT_REACHED_MESSAGE
             message = reason.format(limit=session.prim_limit)
         elif blocked:
-            reason = _LIMIT_BLOCKED_MESSAGE
+            reason = _SCENE_LIMIT_BLOCKED_MESSAGE if session.scene_limited else _LIMIT_BLOCKED_MESSAGE
             prototype_root, instances = max(blocked.items(), key=lambda item: item[1])
             message = reason.format(name=prototype_root.name, count=instances, limit=session.prim_limit)
         elif session.cut_short:
@@ -871,7 +951,7 @@ class ScatterBrushTool:
         # Showing both makes the instance multiplier visible; they only differ on a replicated prototype.
         text = f"{rendered:,} prims" if rendered == placed else f"{placed:,} placed  ->  {rendered:,} prims"
         if session.limit_reached:
-            text = f"{text}  {_LIMIT_REACHED_SUFFIX}"
+            text = f"{text}  {_SCENE_LIMIT_SUFFIX if session.scene_limited else _LIMIT_REACHED_SUFFIX}"
         elif blocked_here:
             text = f"{text}  {_LIMIT_BLOCKED_SUFFIX}"
         elif session.pending:

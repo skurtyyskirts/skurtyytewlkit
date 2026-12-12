@@ -563,6 +563,26 @@ class TestScatterFloodCommand(omni.kit.test.AsyncTestCase):
             records=[record.to_dict() for record in self._records],
         )
 
+    async def test_undo_of_a_flood_that_authored_nothing_still_gives_back_the_placements_it_merged(self):
+        # Arrange - every name the flood asks for is taken, so it creates nothing, but it still merges what is loose
+        author_placements(self._layer, self._records)
+        omni.kit.commands.execute(
+            "ScatterFloodCommand",
+            context_name="",
+            layer_identifier=self._layer.identifier,
+            records=[record.to_dict() for record in self._records],
+            instance=True,
+        )
+        merged_away = self._layer.GetPrimAtPath(self._records[0].prim_path) is None
+
+        # Act
+        omni.kit.undo.undo()
+
+        # Assert
+        self.assertTrue(merged_away)
+        for record in self._records:
+            self.assertIsNotNone(self._layer.GetPrimAtPath(record.prim_path), record.prim_name)
+
     async def test_do_authors_placements(self):
         # Arrange
         self.assertIsNone(self._layer.GetPrimAtPath(_CONTAINER_PATH))

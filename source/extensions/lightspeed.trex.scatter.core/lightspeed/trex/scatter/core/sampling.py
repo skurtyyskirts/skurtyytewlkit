@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 __all__ = [
+    "AssetChooser",
     "PaddingIndex",
     "ParentSpaceOrigin",
     "asset_up_correction",
@@ -41,6 +42,7 @@ __all__ = [
     "up_axis_vector",
 ]
 
+import bisect
 import math
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
@@ -152,18 +154,47 @@ def tangent_basis(normal: np.ndarray, hint: np.ndarray | None = None) -> tuple[n
     return tangent, bitangent
 
 
+class AssetChooser:
+    """Picks enabled assets with probability proportional to their weight, the palette read once.
+
+    A stamp chooses an asset for every placement it makes from a palette that does not change while it does, and
+    asking numpy for a weighted choice each time spent about 80 microseconds a placement validating and summing the
+    same weights. This keeps the cumulative weights and draws the way ``Generator.choice`` does, one uniform double
+    looked up in them, so a seed chooses exactly the assets it chose before and leaves its generator where it did.
+    """
+
+    def __init__(self, assets: Sequence[ScatterAssetEntry]):
+        """
+        Args:
+            assets: Palette to choose from; disabled entries and entries without a positive weight are never chosen.
+        """
+        self._candidates = [asset for asset in assets if asset.enabled and asset.weight > 0.0]
+        self._cumulative: list[float] = []
+        if self._candidates:
+            weights = np.array([asset.weight for asset in self._candidates], dtype=np.float64)
+            # The same arithmetic, in the same order, as ``Generator.choice`` applies to the ``p`` it is given.
+            cumulative = (weights / weights.sum()).cumsum()
+            cumulative /= cumulative[-1]
+            self._cumulative = cumulative.tolist()
+
+    def choose(self, rng: np.random.Generator) -> ScatterAssetEntry | None:
+        """Pick one asset, drawing one uniform double from ``rng``.
+
+        Returns:
+            The chosen entry, or None, without drawing, when no entry is enabled with a positive weight.
+        """
+        if not self._candidates:
+            return None
+        return self._candidates[bisect.bisect_right(self._cumulative, rng.random())]
+
+
 def choose_asset(rng: np.random.Generator, assets: Sequence[ScatterAssetEntry]) -> ScatterAssetEntry | None:
     """Pick one enabled asset with probability proportional to its weight.
 
     Returns:
         The chosen entry, or None when no entry is enabled with a positive weight.
     """
-    candidates = [asset for asset in assets if asset.enabled and asset.weight > 0.0]
-    if not candidates:
-        return None
-    weights = np.array([asset.weight for asset in candidates], dtype=np.float64)
-    index = int(rng.choice(len(candidates), p=weights / weights.sum()))
-    return candidates[index]
+    return AssetChooser(assets).choose(rng)
 
 
 def _shape_unit_sample(u: float, weight: float, bias: float) -> float:
@@ -270,7 +301,7 @@ def parent_uniform_scale(matrix: Gf.Matrix4d) -> float:
     map, so only its magnitude belongs here.
 
     Returns:
-        The factor; 1.0 for a near-degenerate matrix, so a collapsed instance cannot divide a placement's size up to
+        The factor; 1.0 for a degenerate matrix, so a collapsed instance cannot divide a placement's size up to
         infinity.
     """
     linear = Gf.Matrix3d(
@@ -278,10 +309,12 @@ def parent_uniform_scale(matrix: Gf.Matrix4d) -> float:
         matrix[1][0], matrix[1][1], matrix[1][2],
         matrix[2][0], matrix[2][1], matrix[2][2],
     )  # fmt: skip
-    determinant = abs(linear.GetDeterminant())
-    if determinant < _EPSILON:
+    scale = abs(linear.GetDeterminant()) ** (1.0 / 3.0)
+    # Compared as a scale, not as the determinant, which is its cube: against the determinant, every instance scaled
+    # below a thousandth counted as collapsed, and its placements came out a thousand times too small.
+    if not math.isfinite(scale) or scale < _EPSILON:
         return 1.0
-    return float(determinant ** (1.0 / 3.0))
+    return float(scale)
 
 
 def asset_up_correction(asset_up: UpAxis, stage_up: UpAxis) -> Gf.Rotation:

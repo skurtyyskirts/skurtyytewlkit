@@ -38,13 +38,14 @@ from pydantic import ValidationError
 
 from .assets import (
     asset_comparison_key,
+    asset_in_project,
     normalize_asset_path,
     read_asset_meters_per_unit,
     read_asset_natural_extent,
     read_asset_up_axis,
 )
 from .constants import GROUP_PRESET_PREFIX, SCATTER_GROUPS_LAYER_DATA_KEY, SURFACE_PREVIEWS_SUBDIRECTORY
-from .controller import flood_targets
+from .controller import flood_targets, get_scatter_brush_controller
 from .geometry import MeshSurfaceCache
 from .group_models import (
     ScatterAmount,
@@ -303,12 +304,16 @@ class ScatterGroupsCore:
         Returns:
             The group as recorded.
         """
-        settings = group_settings(group)
+        # The one thing a group takes from the brush: how much scatter the scene may hold is the user's decision
+        # for this scene and this machine, and a group built on the default would let an agent paint past a limit
+        # the user lowered, or be refused under one the user raised.
+        scene_prim_limit = get_scatter_brush_controller().settings.scene_prim_limit
+        settings = group_settings(group).model_copy(update={"scene_prim_limit": scene_prim_limit})
         prototypes = _resolve_prototypes(stage, group.material_paths, group.prim_paths)
         targets = [target for path in prototypes if (target := build_prototype_target(stage, path)) is not None]
         if not targets:
             raise ValueError("None of the given surfaces holds a captured mesh to scatter on")
-        assets = [_prepare_asset(asset) for asset in group.assets]
+        assets = [_prepare_asset(stage, asset) for asset in group.assets]
         materials = build_materials_payload(layer, assets) if settings.assign_textures else {}
 
         cache = MeshSurfaceCache(lambda: stage)
@@ -452,15 +457,28 @@ def _resolve_prototypes(stage: Usd.Stage, material_paths: list[str], prim_paths:
     return list(dict.fromkeys(prototypes))
 
 
-def _prepare_asset(asset: ScatterGroupAssetModel) -> ScatterAssetEntry:
+def _prepare_asset(stage: Usd.Stage, asset: ScatterGroupAssetModel) -> ScatterAssetEntry:
     """Measure an asset and resolve its textures the way adding it to the brush palette does.
 
+    Args:
+        stage: Stage the group scatters on, whose project the asset has to belong to.
+        asset: The asset a group asked for.
+
+    Returns:
+        The palette entry the group floods with.
+
     Raises:
-        ValueError: When the file is not an ingested asset or holds no geometry.
+        ValueError: When the file is not an ingested asset, lies outside the open project or holds no geometry.
     """
     path = normalize_asset_path(asset.path)
     if not is_asset_ingested(path, ignore_invalid_paths=False):
         raise ValueError(f"'{path}' is not an ingested asset; ingest it with remix_ingest_model_asset first")
+    if not asset_in_project(stage, path):
+        # A group records its assets relative to its layer, so one from elsewhere would leave the project by path.
+        raise ValueError(
+            f"'{path}' is outside the open project; ingest the model into this project with "
+            "remix_ingest_model_asset and scatter the ingested file"
+        )
     extent = read_asset_natural_extent(path)
     if extent == (0.0, 0.0, 0.0):
         raise ValueError(f"'{path}' cannot be read or holds no geometry")

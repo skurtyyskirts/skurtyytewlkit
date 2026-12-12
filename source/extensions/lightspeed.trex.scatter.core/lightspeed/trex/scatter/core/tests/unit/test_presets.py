@@ -27,7 +27,7 @@ import omni.kit.test
 
 from lightspeed.trex.scatter.core import constants as constants_module
 from lightspeed.trex.scatter.core import presets as presets_module
-from lightspeed.trex.scatter.core.settings import ScatterBrushSettings
+from lightspeed.trex.scatter.core.settings import ApplyTo, ScatterBrushSettings
 
 
 class TestPresetStore(omni.kit.test.AsyncTestCase):
@@ -190,6 +190,21 @@ class TestPresetStore(omni.kit.test.AsyncTestCase):
         # Act / Assert
         with self.assertRaises(ValueError):
             self.store.load("Bad")
+
+    async def test_load_with_an_unreadable_settings_version_reads_the_preset_as_saved_before_versioning(self):
+        # A preset edited by hand can hold null, a list or Infinity there, none of which is a validation error.
+        for version in (None, [2], float("inf")):
+            with self.subTest(version=version):
+                # Arrange
+                self.directory.mkdir(parents=True, exist_ok=True)
+                data = {"settings_version": version, "radius": 33.0, "apply_to": "ALL"}
+                (self.directory / "Edited.json").write_text(json.dumps(data), encoding="utf-8")
+
+                # Act
+                loaded = self.store.load("Edited")
+
+                # Assert
+                self.assertEqual((loaded.radius, loaded.apply_to), (33.0, ApplyTo.SELECTED))
 
     async def test_load_with_missing_preset_raises_value_error(self):
         # Arrange

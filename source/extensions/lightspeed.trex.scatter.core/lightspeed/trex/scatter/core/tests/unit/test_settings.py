@@ -84,6 +84,7 @@ class TestScatterBrushSettings(omni.kit.test.AsyncTestCase):
             "erase_scope": settings_module.EraseScope.ALL_SCATTERED,
             "flood_max_instances": 300,
             "prim_budget": 10000,
+            "scene_prim_limit": 250000,
             "assign_textures": True,
         }
 
@@ -180,6 +181,22 @@ class TestScatterBrushSettings(omni.kit.test.AsyncTestCase):
 
         # Assert
         self.assertEqual((settings.apply_to, settings.conform_to_surface), (settings_module.ApplyTo.ALL, True))
+
+    async def test_from_json_dict_with_an_unreadable_settings_version_reads_the_data_as_saved_before_versioning(self):
+        # A preset edited by hand can hold any of these, and loading one must not raise past the preset handlers.
+        for version in ("abc", None, [2], float("inf")):
+            with self.subTest(version=version):
+                # Arrange
+                data = {"settings_version": version, "radius": 80.0, "apply_to": "ALL"}
+
+                # Act
+                settings = settings_module.ScatterBrushSettings.from_json_dict(data)
+
+                # Assert
+                self.assertEqual(
+                    (settings.radius, settings.apply_to, settings.settings_version),
+                    (80.0, settings_module.ApplyTo.SELECTED, settings_module.SETTINGS_VERSION),
+                )
 
     async def test_init_with_apply_to_all_keeps_it_without_a_settings_version(self):
         # Arrange - only data read back from disk is brought forward; settings built in code are taken as given
@@ -486,6 +503,18 @@ class TestAssetsCarbPersistence(omni.kit.test.AsyncTestCase):
         # Assert
         self.assertEqual(dumped["texture_source"], "rock.a.rtex.dds")
 
+    async def test_asset_entry_persists_the_hash_its_measurement_was_taken_at(self):
+        # Arrange - without it a later session cannot tell that the asset was ingested again since it was measured
+        entry = settings_module.ScatterAssetEntry(
+            path="rock.usd", natural_extent=(1.0, 2.0, 3.0), measured_hash="0123abcd"
+        )
+
+        # Act
+        dumped = entry.model_dump(mode="json")
+
+        # Assert
+        self.assertEqual(dumped["measured_hash"], "0123abcd")
+
     async def test_asset_entry_from_an_older_persisted_blob_defaults_the_texture_and_measurement_fields(self):
         # Arrange
         blob = {"path": "rock.usd", "enabled": True, "weight": 1.0, "up_axis": "Z"}
@@ -560,6 +589,7 @@ class TestAssetsCarbPersistence(omni.kit.test.AsyncTestCase):
                     "up_axis": "Z",
                     "meters_per_unit": 1.0,
                     "natural_extent": [0.0, 0.0, 0.0],
+                    "measured_hash": "",
                     "texture_source": "",
                 }
             ],
@@ -678,3 +708,51 @@ class TestPrimBudgetStatus(omni.kit.test.AsyncTestCase):
 
         # Assert
         self.assertEqual(status, settings_module.PrimBudgetStatus.OK)
+
+    async def test_scene_prim_room_with_scene_below_its_limit_returns_what_is_left(self):
+        # Arrange
+        limit = 250000
+
+        # Act
+        room = settings_module.scene_prim_room(240000, limit)
+
+        # Assert
+        self.assertEqual(room, 10000)
+
+    async def test_scene_prim_room_with_scene_at_or_past_its_limit_returns_zero(self):
+        for rendered in (250000, 900000):
+            with self.subTest(title=f"rendered={rendered}"):
+                # Arrange
+                limit = 250000
+
+                # Act
+                room = settings_module.scene_prim_room(rendered, limit)
+
+                # Assert
+                self.assertEqual(room, 0)
+
+    async def test_scene_prim_status_follows_how_full_the_scene_is(self):
+        statuses = settings_module.PrimBudgetStatus
+        for rendered, expected in (
+            (0, statuses.OK),
+            (799, statuses.OK),
+            (800, statuses.WARNING),
+            (1000, statuses.ALERT),
+        ):
+            with self.subTest(title=f"rendered={rendered}"):
+                # Arrange
+                limit = 1000
+
+                # Act
+                status = settings_module.scene_prim_status(rendered, limit)
+
+                # Assert
+                self.assertEqual(status, expected)
+
+    async def test_init_with_scene_prim_limit_past_one_million_raises_validation_error(self):
+        # Arrange
+        kwargs = {"scene_prim_limit": 1_000_001}
+
+        # Act / Assert
+        with self.assertRaises(ValidationError):
+            settings_module.ScatterBrushSettings(**kwargs)

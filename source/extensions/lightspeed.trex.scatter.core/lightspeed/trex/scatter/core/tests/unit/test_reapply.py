@@ -202,6 +202,10 @@ class _ScatterStageTestCase(omni.kit.test.AsyncTestCase):
         author_placement_transforms(self.layer, after)
         return outcome
 
+    def wind_the_capture_the_other_way_round(self) -> None:
+        """Reverse the winding of the capture quad, so its normals point into the ground as many a capture's do."""
+        UsdGeom.Mesh(self.stage.GetPrimAtPath(_MESH_PATH)).GetFaceVertexIndicesAttr().Set([0, 3, 2, 1])
+
 
 class TestResolveScope(_ScatterStageTestCase):
     async def test_selecting_a_mesh_scopes_to_the_container_of_the_current_preset(self):
@@ -420,6 +424,23 @@ class TestReapplyTransforms(_ScatterStageTestCase):
         # Assert
         self.assertEqual(outcome.recovered, 1)
         self.assertEqual(outcome.reapplied, 1)
+
+    async def test_reapplying_recovers_a_placement_on_a_reversed_capture_onto_the_side_facing_up(self):
+        # Arrange - painted before surfaces were recorded, on a capture whose own normals point into the ground
+        legacy = self.grass[0]
+        spec = self.layer.GetPrimAtPath(Sdf.Path(legacy))
+        spec.RemoveProperty(spec.attributes[SCATTER_ORIGIN_ATTR])
+        spec.RemoveProperty(spec.attributes[SCATTER_TRANSFORM_KEY_ATTR])
+        self.wind_the_capture_the_other_way_round()
+
+        # Act
+        _before, after, outcome = reapply_transforms(
+            self.stage, self.layer, _scope_of([legacy]), _settings(vertical_offset=5.0), [_asset()], self.cache
+        )
+
+        # Assert - lifted along the recovered normal, so it stands above the floor it was painted on, not under it
+        self.assertEqual(outcome.recovered, 1)
+        self.assertAlmostEqual(after[0].translate[2], 5.0, places=6)
 
     async def test_reapplying_counts_a_placement_with_no_opinion_in_the_layer_as_foreign(self):
         # Arrange

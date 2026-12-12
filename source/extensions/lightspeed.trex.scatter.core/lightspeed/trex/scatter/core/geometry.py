@@ -26,9 +26,11 @@ __all__ = [
     "closest_point_on_triangles",
     "closest_points",
     "raycast",
+    "release_mesh_caches",
     "triangulate_faces",
 ]
 
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -420,6 +422,7 @@ class MeshSurfaceCache:
         self._stage: Usd.Stage | None = None
         self._stage_key: tuple[str, str] | None = None
         self._subscription = None
+        _LIVE_CACHES.add(self)
 
     def get(self, mesh_path: Sdf.Path | str) -> MeshGeometry | None:
         """Return the cached geometry for a mesh, building it on first use.
@@ -575,10 +578,21 @@ class MeshSurfaceCache:
         self._entries.clear()
         self._bounds.clear()
 
+    def release_stage(self) -> None:
+        """Let go of the stage, its change listener and everything read from it; the cache stays usable.
+
+        A cache only notices that its stage is gone the next time it is asked something, and until then it holds
+        the stage and a listener on it. A brush that was switched off before its project was closed is not asked
+        anything, so the whole closed project stayed in memory beside the next one opened. The next query attaches
+        to whichever stage is open then.
+        """
+        self._detach_stage()
+
     def destroy(self) -> None:
         """Release the stage subscription and all cached data; the cache returns None afterwards."""
         self._detach_stage()
         self._stage_getter = None
+        _LIVE_CACHES.discard(self)
 
     def _sync_stage(self) -> Usd.Stage | None:
         """Resolve the current stage and (re)attach the change listener when it differs from the tracked one."""
@@ -659,6 +673,21 @@ class MeshSurfaceCache:
             subtree_roots.add(prim_path)
         elif name in _GEOMETRY_PROPERTY_NAMES and prim_path in self._bounds:
             exact_meshes.add(prim_path)
+
+
+# Every cache that has not been destroyed, so that a closing stage can be released from all of them at once: the
+# viewport brush, the move gizmo, the live-edit driver and the Scatter window each own one.
+_LIVE_CACHES: weakref.WeakSet[MeshSurfaceCache] = weakref.WeakSet()
+
+
+def release_mesh_caches() -> None:
+    """Make every live :class:`MeshSurfaceCache` let go of its stage, as a stage that is closing needs.
+
+    Called by the extension when the stage of its USD context closes. Caches keep working: each attaches to the
+    stage that is open the next time it is queried.
+    """
+    for cache in list(_LIVE_CACHES):
+        cache.release_stage()
 
 
 def _assemble_geometry(

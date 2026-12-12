@@ -34,7 +34,12 @@ from pxr import Gf, Sdf, Usd
 from lightspeed.trex.scatter.core import commands as commands_module
 from lightspeed.trex.scatter.core import stroke as stroke_module
 from lightspeed.trex.scatter.core.constants import IS_REMIX_SCATTER_ATTR
-from lightspeed.trex.scatter.core.placement import PlacementRecord, author_placements, existing_placement_points
+from lightspeed.trex.scatter.core.placement import (
+    PlacementRecord,
+    SceneScatterCost,
+    author_placements,
+    existing_placement_points,
+)
 from lightspeed.trex.scatter.core.settings import ScatterAssetEntry, ScatterBrushSettings, UpAxis
 
 _LAYER_IDENTIFIER = "anon:stroke_test.usda"
@@ -145,6 +150,10 @@ class TestStrokeSession(omni.kit.test.AsyncTestCase):
         self.instanced_points = enter(
             mock.patch.object(stroke_module, "instanced_points", return_value=np.empty((0, 3)))
         )
+        # The stage is a mock, so the scene a stroke measures its room against is whatever a test says it holds.
+        self.scene_scatter_cost = enter(
+            mock.patch.object(stroke_module, "scene_scatter_cost", return_value=SceneScatterCost())
+        )
         self.instanced_pool = enter(mock.patch.object(stroke_module, "instanced_pool"))
         # The instanced pool's per-stamp query decides which instancer entries each erase stamp removes.
         self.instanced_candidates = self.instanced_pool.return_value.take_within
@@ -183,7 +192,9 @@ class TestStrokeSession(omni.kit.test.AsyncTestCase):
         reads = iter(range(clock_reads))
         self.clock.side_effect = lambda: 0.0 if next(reads, None) is not None else 1.0
 
-    def _make_session(self, erase: bool = False, **settings_overrides) -> stroke_module.StrokeSession:
+    def _make_session(
+        self, erase: bool = False, view_point: Gf.Vec3d | None = None, **settings_overrides
+    ) -> stroke_module.StrokeSession:
         settings_kwargs = {"stamp_spacing": 10.0, "radius": 50.0, "padding": 0.0}
         settings_kwargs.update(settings_overrides)
         return stroke_module.StrokeSession(
@@ -195,7 +206,27 @@ class TestStrokeSession(omni.kit.test.AsyncTestCase):
             stage_up=UpAxis.Z,
             seed=7,
             stroke_index=3,
+            view_point=view_point,
         )
+
+    @staticmethod
+    def _raycast_under_ledge(ledge_height: float):
+        """Cache stand-in for a mesh made of the ground at z = 0 and a ledge at ``ledge_height`` over x in [15, 35].
+
+        Returns:
+            A ``raycast`` replacement answering with the nearest of the two surfaces the ray reaches.
+        """
+
+        def raycast(_mesh_path, origin, direction) -> SimpleNamespace | None:
+            origin = np.asarray(origin, dtype=np.float64)
+            direction = np.asarray(direction, dtype=np.float64)
+            for height, reaches in ((ledge_height, lambda x: 15.0 <= x <= 35.0), (0.0, lambda _x: True)):
+                distance = (height - origin[2]) / direction[2]
+                if distance > 0.0 and reaches(origin[0] + direction[0] * distance):
+                    return SimpleNamespace(distance=distance)
+            return None
+
+        return raycast
 
     def _stamp_centers_x(self) -> list[float]:
         return [round(float(call.args[2].position[0]), 6) for call in self.generate_stamp.call_args_list]
@@ -391,9 +422,24 @@ class TestStrokeSession(omni.kit.test.AsyncTestCase):
         # Act
         session.begin(_make_hit((0.0, 0.0, 0.0)), self.target_a, _make_sample((0.0, 0.0, 0.0)))
 
-        # Assert
-        self.author_placements.assert_called_once_with(self.layer, records, {})
+        # Assert - the last argument is the stroke's own placement templates, empty before the first stamp fills them
+        self.author_placements.assert_called_once_with(self.layer, records, {}, {})
         self.assertEqual(session.placed_count, 2)
+
+    async def test_every_stamp_of_a_stroke_authors_from_the_same_placement_templates(self):
+        # Arrange - a stamp holds a placement or two of each asset, so templates that lasted one stamp would be built
+        # for nearly every placement
+        self.generate_stamp.return_value = [_make_record("s_1")]
+        session = self._make_session(stamp_spacing=10.0)
+        session.begin(_make_hit((0.0, 0.0, 0.0)), self.target_a, _make_sample((0.0, 0.0, 0.0)))
+
+        # Act
+        session.update(_make_hit((30.0, 0.0, 0.0)), self.target_a, _make_sample((30.0, 0.0, 0.0)))
+
+        # Assert
+        templates = [call.args[3] for call in self.author_placements.call_args_list]
+        self.assertEqual(len(templates), 4)
+        self.assertTrue(all(each is templates[0] for each in templates))
 
     async def test_begin_builds_the_materials_payload_once_for_the_whole_stroke(self):
         # Arrange
@@ -481,6 +527,34 @@ class TestStrokeSession(omni.kit.test.AsyncTestCase):
 
         # Assert
         self.assertEqual(self.generate_stamp.call_count, 1)
+
+    async def test_update_stamps_through_a_layer_less_than_half_a_spacing_above_the_surface(self):
+        # Arrange
+        # The walk skips stamps its own mesh hides from the camera (the viewport E2E paints that case on a capture),
+        # but a decal lying 4 units above the ground hides nothing a stroke at a 10 unit spacing could resolve.
+        self.cache.raycast.side_effect = self._raycast_under_ledge(4.0)
+        session = self._make_session(stamp_spacing=10.0, view_point=Gf.Vec3d(25.0, 0.0, 1000.0))
+        session.begin(_make_hit((0.0, 0.0, 0.0)), self.target_a, _make_sample((0.0, 0.0, 0.0)))
+
+        # Act
+        session.update(_make_hit((50.0, 0.0, 0.0)), self.target_a, _make_sample((50.0, 0.0, 0.0)))
+
+        # Assert
+        self.assertEqual(self._stamp_centers_x(), [0.0, 10.0, 20.0, 30.0, 40.0, 50.0])
+        self.assertEqual(self.cache.raycast.call_count, 5)
+
+    async def test_update_without_a_view_point_stamps_the_whole_walk_without_casting_rays(self):
+        # Arrange
+        self.cache.raycast.side_effect = self._raycast_under_ledge(50.0)
+        session = self._make_session(stamp_spacing=10.0)
+        session.begin(_make_hit((0.0, 0.0, 0.0)), self.target_a, _make_sample((0.0, 0.0, 0.0)))
+
+        # Act
+        session.update(_make_hit((50.0, 0.0, 0.0)), self.target_a, _make_sample((50.0, 0.0, 0.0)))
+
+        # Assert
+        self.assertEqual(self._stamp_centers_x(), [0.0, 10.0, 20.0, 30.0, 40.0, 50.0])
+        self.cache.raycast.assert_not_called()
 
     async def test_update_with_new_target_resets_segment_and_stamps_once(self):
         # Arrange
@@ -1350,6 +1424,100 @@ class TestStrokeSession(omni.kit.test.AsyncTestCase):
         # Assert
         self.assertEqual(self.erase_candidates.call_count, 4)
         self.assertFalse(session.limit_reached)
+
+    async def test_begin_with_the_scene_at_its_limit_places_nothing_and_says_the_scene_stopped_it(self):
+        # Arrange
+        self.scene_scatter_cost.return_value = SceneScatterCost(placements=100, rendered_prims=100)
+        self.generate_stamp.return_value = [_make_record("s_1")]
+        session = self._make_session(scene_prim_limit=100)
+
+        # Act
+        session.begin(_make_hit((0.0, 0.0, 0.0)), self.target_a, _make_sample((0.0, 0.0, 0.0)))
+
+        # Assert
+        self.assertTrue(session.limit_reached)
+        self.assertTrue(session.scene_limited)
+        self.assertEqual(session.placed_count, 0)
+        self.assertEqual(session.blocked_prototypes, {})
+        self.author_placements.assert_not_called()
+
+    async def test_stroke_with_less_scene_room_than_its_own_limit_stops_at_the_scene_limit(self):
+        # Arrange
+        self.scene_scatter_cost.return_value = SceneScatterCost(placements=97, rendered_prims=97)
+        self.generate_stamp.side_effect = lambda *_args, **_kwargs: [_make_record(f"s_{index}") for index in range(8)]
+        session = self._make_session(prim_budget=10, scene_prim_limit=100)
+
+        # Act
+        session.begin(_make_hit((0.0, 0.0, 0.0)), self.target_a, _make_sample((0.0, 0.0, 0.0)))
+
+        # Assert
+        self.assertEqual(session.prim_limit, 3)
+        self.assertEqual(session.placed_count, 3)
+        self.assertTrue(session.limit_reached)
+        self.assertTrue(session.scene_limited)
+        self.assertEqual(session.scene_rendered_prims, 100)
+
+    async def test_stroke_on_a_replicated_target_counts_the_scene_room_in_rendered_prims(self):
+        # Arrange - 10 placements already render 90 prims, so 10 prims are left: 2 placements on a mesh of 5 instances
+        self.scene_scatter_cost.return_value = SceneScatterCost(placements=10, rendered_prims=90)
+        self.generate_stamp.side_effect = lambda *_args, **_kwargs: [_make_record(f"s_{index}") for index in range(8)]
+        session = self._make_session(prim_budget=10, scene_prim_limit=100)
+
+        # Act
+        session.begin(
+            _make_hit((0.0, 0.0, 0.0)), _make_target("mesh_A", instance_count=5), _make_sample((0.0, 0.0, 0.0))
+        )
+
+        # Assert
+        self.assertEqual(session.prim_limit, 10)
+        self.assertEqual(session.placed_count, 2)
+        self.assertEqual(session.rendered_prims, 10)
+        self.assertEqual(session.scene_rendered_prims, 100)
+        self.assertTrue(session.limit_reached)
+        self.assertTrue(session.scene_limited)
+
+    async def test_stroke_with_more_scene_room_than_its_own_limit_keeps_the_stroke_limit(self):
+        # Arrange
+        self.scene_scatter_cost.return_value = SceneScatterCost(placements=40, rendered_prims=40)
+        self.generate_stamp.side_effect = lambda *_args, **_kwargs: [_make_record(f"s_{index}") for index in range(20)]
+        session = self._make_session(prim_budget=2, scene_prim_limit=1000)
+
+        # Act
+        session.begin(_make_hit((0.0, 0.0, 0.0)), self.target_a, _make_sample((0.0, 0.0, 0.0)))
+
+        # Assert
+        self.assertEqual(session.prim_limit, 10)
+        self.assertEqual(session.placed_count, 10)
+        self.assertTrue(session.limit_reached)
+        self.assertFalse(session.scene_limited)
+
+    async def test_stroke_counts_the_scene_once_however_many_stamps_it_makes(self):
+        # Arrange
+        self.generate_stamp.return_value = [_make_record("s_1")]
+        session = self._make_session(stamp_spacing=10.0)
+        session.begin(_make_hit((0.0, 0.0, 0.0)), self.target_a, _make_sample((0.0, 0.0, 0.0)))
+
+        # Act
+        session.update(_make_hit((50.0, 0.0, 0.0)), self.target_a, _make_sample((50.0, 0.0, 0.0)))
+
+        # Assert
+        self.assertEqual(session.stamp_count, 6)
+        self.scene_scatter_cost.assert_called_once_with(self.stage)
+
+    async def test_erase_stroke_with_the_scene_at_its_limit_keeps_erasing_without_counting_the_scene(self):
+        # Arrange
+        self.scene_scatter_cost.return_value = SceneScatterCost(placements=100, rendered_prims=100)
+        session = self._make_session(erase=True, stamp_spacing=10.0, scene_prim_limit=100)
+        session.begin(_make_hit((0.0, 0.0, 0.0)), self.target_a, _make_sample((0.0, 0.0, 0.0)))
+
+        # Act
+        session.update(_make_hit((30.0, 0.0, 0.0)), self.target_a, _make_sample((30.0, 0.0, 0.0)))
+
+        # Assert
+        self.assertEqual(self.erase_candidates.call_count, 4)
+        self.assertFalse(session.limit_reached)
+        self.assertFalse(session.scene_limited)
+        self.scene_scatter_cost.assert_not_called()
 
     async def test_end_out_of_time_leaves_the_rest_of_the_path_unpainted_and_reports_it(self):
         # Arrange

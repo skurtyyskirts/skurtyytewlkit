@@ -34,7 +34,7 @@ from lightspeed.trex.scatter.core import commands as commands_module
 from lightspeed.trex.scatter.core import constants as constants_module
 from lightspeed.trex.scatter.core import controller as controller_module
 from lightspeed.trex.scatter.core.commands import ScatterStrokeKind
-from lightspeed.trex.scatter.core.placement import PlacementRecord
+from lightspeed.trex.scatter.core.placement import PlacementRecord, SceneScatterCost
 from lightspeed.trex.scatter.core.settings import (
     Falloff,
     ScatterAssetEntry,
@@ -49,6 +49,7 @@ from lightspeed.trex.scatter.core.targets import ScatterTarget
 
 _ROCK = "C:/project/assets/ingested/rock.usd"
 _GRASS = "C:/project/assets/ingested/grass.usd"
+_FERN = "C:/project/assets/ingested/fern.usd"
 _ANCHOR_HASH = "0123456789ABCDEF"
 _ANCHOR_PROTOTYPE = f"/RootNode/meshes/mesh_{_ANCHOR_HASH}"
 
@@ -111,6 +112,20 @@ def _patch_controller_environment(stack: contextlib.ExitStack) -> SimpleNamespac
     )
 
 
+def _patch_foreign_assets(stack: contextlib.ExitStack, *foreign: str) -> mock.Mock:
+    """Patch the project test: ``foreign`` belong to another project, every other asset to the open one."""
+    return stack.enter_context(
+        mock.patch.object(controller_module, "asset_in_project", side_effect=lambda _stage, path: path not in foreign)
+    )
+
+
+def _patch_open_project(stack: contextlib.ExitStack, *foreign: str) -> mock.Mock:
+    """Patch the USD context and the project test, for calls that do not go through the flood patches."""
+    usd_context = _make_usd_context(Usd.Stage.CreateInMemory())
+    stack.enter_context(mock.patch.object(controller_module.omni.usd, "get_context", return_value=usd_context))
+    return _patch_foreign_assets(stack, *foreign)
+
+
 class TestScatterBrushController(omni.kit.test.AsyncTestCase):
     async def setUp(self):
         self._stack = contextlib.ExitStack()
@@ -141,6 +156,15 @@ class TestScatterBrushController(omni.kit.test.AsyncTestCase):
 
     def _persisted_assets(self) -> list[dict]:
         return json.loads(self.settings_store[constants_module.ASSETS_SETTING_PATH])
+
+    def _add_measured_rock(self, source_hash: str) -> None:
+        """Add the rock to the palette as an asset measured while its ingestion hash was ``source_hash``."""
+        with (
+            mock.patch.object(controller_module, "asset_source_hash", return_value=source_hash),
+            mock.patch.object(controller_module, "read_asset_meters_per_unit", return_value=1.0),
+            mock.patch.object(controller_module, "read_asset_natural_extent", return_value=(1.0, 2.0, 3.0)),
+        ):
+            self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
 
     def _patch_flood_dependencies(self, stack: contextlib.ExitStack, stage: Usd.Stage, **overrides) -> dict:
         """Patch every collaborator of flood(); overrides replace the default patch keyword arguments by name."""
@@ -475,6 +499,48 @@ class TestScatterBrushController(omni.kit.test.AsyncTestCase):
         # Assert
         self.assertEqual(reported, [_ROCK])
 
+    async def test_report_mismatched_asset_up_axes_with_an_agreeing_axis_reads_the_file_once(self):
+        # Arrange - this runs at the start of every stroke and flood, and reading the axis opens the asset
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+
+        with mock.patch.object(controller_module, "read_authored_asset_up_axis", return_value=UpAxis.Z) as read_axis:
+            # Act
+            for _ in range(3):
+                self.controller.report_mismatched_asset_up_axes()
+
+        # Assert
+        read_axis.assert_called_once_with(_ROCK)
+
+    async def test_report_mismatched_asset_up_axes_reads_an_agreeing_asset_again_once_it_was_re_ingested(self):
+        # Arrange - ingesting again can change the axis the file authors
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+        with mock.patch.object(controller_module, "read_authored_asset_up_axis", return_value=UpAxis.Z):
+            self.controller.report_mismatched_asset_up_axes()
+
+        with (
+            mock.patch.object(controller_module, "asset_source_hash", return_value="new"),
+            mock.patch.object(controller_module, "read_authored_asset_up_axis", return_value=UpAxis.Y),
+        ):
+            # Act
+            reported = self.controller.report_mismatched_asset_up_axes()
+
+        # Assert
+        self.assertEqual(reported, [_ROCK])
+
+    async def test_report_mismatched_asset_up_axes_reads_an_agreeing_asset_again_once_its_up_axis_was_set(self):
+        # Arrange
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+
+        with mock.patch.object(controller_module, "read_authored_asset_up_axis", return_value=UpAxis.Z):
+            self.controller.report_mismatched_asset_up_axes()
+            self.controller.set_asset_up_axis(_ROCK, UpAxis.Y)
+
+            # Act
+            reported = self.controller.report_mismatched_asset_up_axes()
+
+        # Assert
+        self.assertEqual(reported, [_ROCK])
+
     async def test_post_stroke_summary_after_an_up_axis_mismatch_keeps_the_mismatch_in_front_of_it(self):
         # Arrange - the mismatch is reported as the stroke starts, and the summary arrives when it ends
         self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
@@ -678,6 +744,215 @@ class TestScatterBrushController(omni.kit.test.AsyncTestCase):
 
         # Assert
         self.assertEqual([asset.path for asset in enabled], [_ROCK])
+
+    async def test_paintable_assets_with_an_asset_of_another_project_leaves_it_out(self):
+        # Arrange - the palette is kept from one project to the next, so it can hold what the open one does not own
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+        self.controller.add_asset(_GRASS, up_axis=UpAxis.Z)
+        self.controller.add_asset(_FERN, up_axis=UpAxis.Z)
+        self.controller.set_asset_enabled(_FERN, False)
+
+        with contextlib.ExitStack() as stack:
+            _patch_open_project(stack, _GRASS)
+
+            # Act
+            paintable = self.controller.paintable_assets("scatter_context")
+
+        # Assert
+        self.assertEqual([asset.path for asset in paintable], [_ROCK])
+
+    async def test_paintable_assets_judges_each_asset_against_the_stage_of_the_given_usd_context(self):
+        # Arrange
+        stage = Usd.Stage.CreateInMemory()
+        usd_context = _make_usd_context(stage)
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+
+        with (
+            mock.patch.object(controller_module.omni.usd, "get_context", return_value=usd_context) as get_context,
+            mock.patch.object(controller_module, "asset_in_project", return_value=True) as in_project,
+        ):
+            # Act
+            self.controller.paintable_assets("scatter_context")
+
+        # Assert
+        get_context.assert_called_once_with("scatter_context")
+        in_project.assert_called_once_with(stage, _ROCK)
+
+    async def test_paintable_assets_without_an_open_stage_returns_every_enabled_asset(self):
+        # With no project open there is nothing an asset could be outside of.
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+        cases = [("a context without a stage", _make_usd_context(None)), ("no such context", None)]
+        for title, usd_context in cases:
+            with self.subTest(title=title):
+                # Arrange
+                get_context = mock.patch.object(controller_module.omni.usd, "get_context", return_value=usd_context)
+
+                with get_context:
+                    # Act
+                    paintable = self.controller.paintable_assets("")
+
+                # Assert
+                self.assertEqual([asset.path for asset in paintable], [_ROCK])
+
+    async def test_foreign_assets_returns_the_enabled_assets_of_another_project(self):
+        # Arrange
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+        self.controller.add_asset(_GRASS, up_axis=UpAxis.Z)
+        self.controller.add_asset(_FERN, up_axis=UpAxis.Z)
+        self.controller.set_asset_enabled(_FERN, False)
+
+        with contextlib.ExitStack() as stack:
+            _patch_open_project(stack, _GRASS, _FERN)
+
+            # Act
+            foreign = self.controller.foreign_assets("scatter_context")
+
+        # Assert
+        self.assertEqual([asset.path for asset in foreign], [_GRASS])
+
+    async def test_report_foreign_assets_with_an_asset_left_to_paint_posts_one_status_that_is_not_an_error(self):
+        # Arrange
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+        self.controller.add_asset(_GRASS, up_axis=UpAxis.Z)
+        status = self._subscribe(self.controller.subscribe_status_message)
+
+        with contextlib.ExitStack() as stack:
+            _patch_open_project(stack, _GRASS)
+
+            # Act
+            left_out = self.controller.report_foreign_assets("")
+
+        # Assert
+        self.assertEqual(left_out, 1)
+        status.assert_called_once_with(
+            "grass.usd belongs to another project and was left out; add it again with ASSETS > Add, which offers to "
+            "copy it into this project",
+            False,
+        )
+
+    async def test_report_foreign_assets_with_no_asset_left_to_paint_posts_an_error(self):
+        # Arrange
+        self.controller.add_asset(_GRASS, up_axis=UpAxis.Z)
+        status = self._subscribe(self.controller.subscribe_status_message)
+
+        with contextlib.ExitStack() as stack:
+            _patch_open_project(stack, _GRASS)
+
+            # Act
+            left_out = self.controller.report_foreign_assets("")
+
+        # Assert
+        self.assertEqual(left_out, 1)
+        status.assert_called_once()
+        text, is_error = status.call_args.args
+        self.assertIn("grass.usd belongs to another project and was left out, so there is nothing to paint with", text)
+        self.assertTrue(is_error)
+
+    async def test_report_foreign_assets_with_more_than_three_names_three_and_counts_the_rest(self):
+        # Arrange
+        names = ("a.usd", "b.usd", "c.usd", "d.usd", "e.usd")
+        foreign = [f"C:/another_project/assets/ingested/{name}" for name in names]
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+        for path in foreign:
+            self.controller.add_asset(path, up_axis=UpAxis.Z)
+        status = self._subscribe(self.controller.subscribe_status_message)
+
+        with contextlib.ExitStack() as stack:
+            _patch_open_project(stack, *foreign)
+
+            # Act
+            left_out = self.controller.report_foreign_assets("")
+
+        # Assert
+        self.assertEqual(left_out, 5)
+        status.assert_called_once_with(
+            "a.usd, b.usd, c.usd and 2 more belong to another project and were left out; add them again with "
+            "ASSETS > Add, which offers to copy them into this project",
+            False,
+        )
+
+    async def test_report_foreign_assets_without_an_asset_of_another_project_posts_nothing(self):
+        # Arrange
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+        status = self._subscribe(self.controller.subscribe_status_message)
+
+        with contextlib.ExitStack() as stack:
+            _patch_open_project(stack)
+
+            # Act
+            left_out = self.controller.report_foreign_assets("")
+
+        # Assert
+        self.assertEqual(left_out, 0)
+        status.assert_not_called()
+
+    async def test_post_stroke_summary_after_foreign_assets_were_reported_keeps_the_report_in_front_of_it(self):
+        # Arrange - the report is posted as the stroke starts, and the summary would take its place when it ends
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+        self.controller.add_asset(_GRASS, up_axis=UpAxis.Z)
+        with contextlib.ExitStack() as stack:
+            _patch_open_project(stack, _GRASS)
+            self.controller.report_foreign_assets("")
+        callback = self._subscribe(self.controller.subscribe_status_message)
+
+        # Act
+        self.controller.post_stroke_summary("Painted 3 placements, rendering 3 prims")
+
+        # Assert
+        text, is_error = callback.call_args.args
+        self.assertTrue(text.startswith("grass.usd belongs to another project and was left out"))
+        self.assertTrue(text.endswith(". Painted 3 placements, rendering 3 prims"))
+        self.assertFalse(is_error)
+
+    async def test_post_stroke_summary_after_the_other_project_was_opened_again_drops_the_report(self):
+        # Arrange - reported in one project, then judged again in the project the asset belongs to
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+        self.controller.add_asset(_GRASS, up_axis=UpAxis.Z)
+        with contextlib.ExitStack() as stack:
+            _patch_open_project(stack, _GRASS)
+            self.controller.report_foreign_assets("")
+        with contextlib.ExitStack() as stack:
+            _patch_open_project(stack)
+            self.controller.report_foreign_assets("")
+        callback = self._subscribe(self.controller.subscribe_status_message)
+
+        # Act
+        self.controller.post_stroke_summary("Painted 3 placements, rendering 3 prims")
+
+        # Assert
+        callback.assert_called_once_with("Painted 3 placements, rendering 3 prims", False)
+
+    async def test_post_stroke_summary_after_the_foreign_asset_was_removed_drops_the_report(self):
+        # Arrange - an erase stroke judges no assets, so its summary would repeat a report that no longer holds
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+        self.controller.add_asset(_GRASS, up_axis=UpAxis.Z)
+        with contextlib.ExitStack() as stack:
+            _patch_open_project(stack, _GRASS)
+            self.controller.report_foreign_assets("")
+        self.controller.remove_asset(_GRASS)
+        callback = self._subscribe(self.controller.subscribe_status_message)
+
+        # Act
+        self.controller.post_stroke_summary("Erased 2 placements")
+
+        # Assert
+        callback.assert_called_once_with("Erased 2 placements", False)
+
+    async def test_post_stroke_summary_after_the_foreign_asset_was_disabled_drops_the_report(self):
+        # Arrange
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+        self.controller.add_asset(_GRASS, up_axis=UpAxis.Z)
+        with contextlib.ExitStack() as stack:
+            _patch_open_project(stack, _GRASS)
+            self.controller.report_foreign_assets("")
+        self.controller.set_asset_enabled(_GRASS, False)
+        callback = self._subscribe(self.controller.subscribe_status_message)
+
+        # Act
+        self.controller.post_stroke_summary("Erased 2 placements")
+
+        # Assert
+        callback.assert_called_once_with("Erased 2 placements", False)
 
     async def test_assets_property_returns_copy_that_does_not_alias_internal_state(self):
         # Arrange
@@ -1219,6 +1494,82 @@ class TestScatterBrushController(omni.kit.test.AsyncTestCase):
         self.assertTrue(changed)
         self.assertEqual(self.controller.assets[0].textures, texture_set)
 
+    async def test_ensure_asset_textures_with_retry_unresolved_resolves_a_set_that_found_nothing_again(self):
+        # Arrange - textures ingested after the asset was added leave the asset's own hash as it was
+        failed = ScatterTextureSet(source_hash="same", reason="no ingested textures were found for this asset")
+        with mock.patch.object(controller_module, "resolve_asset_texture_set", return_value=failed):
+            self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+        found = ScatterTextureSet(
+            source_hash="same",
+            overrides=(
+                ScatterMaterialOverride(
+                    shader_rel_path="XForms/Looks/rock/Shader",
+                    inputs={"inputs:diffuse_texture": "rock.a.rtex.dds"},
+                ),
+            ),
+        )
+
+        with (
+            mock.patch.object(controller_module, "asset_source_hash", return_value="same"),
+            mock.patch.object(controller_module, "resolve_asset_texture_set", return_value=found),
+        ):
+            # Act
+            changed = self.controller.ensure_asset_textures(retry_unresolved=True)
+
+        # Assert
+        self.assertTrue(changed)
+        self.assertEqual(self.controller.assets[0].textures, found)
+
+    async def test_ensure_asset_textures_with_retry_unresolved_and_still_nothing_found_reports_no_change(self):
+        # Arrange - a change is persisted and broadcast, which a project that opens must not cause for nothing
+        failed = ScatterTextureSet(source_hash="same", reason="no ingested textures were found for this asset")
+        with mock.patch.object(controller_module, "resolve_asset_texture_set", return_value=failed):
+            self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+        callback = self._subscribe(self.controller.subscribe_assets_changed)
+
+        with (
+            mock.patch.object(controller_module, "asset_source_hash", return_value="same"),
+            mock.patch.object(controller_module, "resolve_asset_texture_set", return_value=failed) as resolve,
+        ):
+            # Act
+            changed = self.controller.ensure_asset_textures(retry_unresolved=True)
+
+        # Assert
+        self.assertFalse(changed)
+        resolve.assert_called_once_with(_ROCK, "")
+        callback.assert_not_called()
+
+    async def test_ensure_asset_textures_with_retry_unresolved_leaves_a_set_that_has_textures_alone(self):
+        # Arrange - one asset received textures from the brush, the other supplies its own
+        received = ScatterTextureSet(
+            source_hash="same",
+            overrides=(
+                ScatterMaterialOverride(
+                    shader_rel_path="XForms/Looks/rock/Shader",
+                    inputs={"inputs:diffuse_texture": "rock.a.rtex.dds"},
+                ),
+            ),
+        )
+        supplied = ScatterTextureSet(
+            source_hash="same",
+            assigned=("inputs:diffuse_texture",),
+            reason="no matching ingested texture set was found for this asset",
+        )
+        with mock.patch.object(controller_module, "resolve_asset_texture_set", side_effect=[received, supplied]):
+            self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+            self.controller.add_asset(_GRASS, up_axis=UpAxis.Z)
+
+        with (
+            mock.patch.object(controller_module, "asset_source_hash", return_value="same"),
+            mock.patch.object(controller_module, "resolve_asset_texture_set") as resolve,
+        ):
+            # Act
+            changed = self.controller.ensure_asset_textures(retry_unresolved=True)
+
+        # Assert
+        self.assertFalse(changed)
+        resolve.assert_not_called()
+
     async def test_ensure_asset_measurements_does_not_measure_an_unchanged_failure_again(self):
         # Arrange - measuring opens the whole asset, and every stroke asks
         self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
@@ -1249,6 +1600,141 @@ class TestScatterBrushController(omni.kit.test.AsyncTestCase):
         # Assert
         self.assertTrue(changed)
         self.assertEqual(self.controller.assets[0].natural_extent, (4.0, 5.0, 6.0))
+
+    async def test_add_asset_records_and_persists_the_ingestion_hash_it_was_measured_at(self):
+        # Arrange
+        source_hash = "0123abcd"
+
+        # Act
+        self._add_measured_rock(source_hash)
+
+        # Assert
+        self.assertEqual(self.controller.assets[0].measured_hash, source_hash)
+        self.assertEqual(self._persisted_assets()[0]["measured_hash"], source_hash)
+
+    async def test_ensure_asset_measurements_measures_an_asset_again_once_it_was_re_ingested(self):
+        # Arrange - ingesting again can put another mesh or another unit scale under the same path
+        self._add_measured_rock("old")
+        callback = self._subscribe(self.controller.subscribe_assets_changed)
+
+        with (
+            mock.patch.object(controller_module, "asset_source_hash", return_value="new"),
+            mock.patch.object(controller_module, "read_asset_meters_per_unit", return_value=0.01),
+            mock.patch.object(controller_module, "read_asset_natural_extent", return_value=(4.0, 5.0, 6.0)),
+        ):
+            # Act
+            changed = self.controller.ensure_asset_measurements()
+
+        # Assert
+        self.assertTrue(changed)
+        entry = self.controller.assets[0]
+        self.assertEqual(
+            (entry.natural_extent, entry.meters_per_unit, entry.measured_hash), ((4.0, 5.0, 6.0), 0.01, "new")
+        )
+        callback.assert_called_once_with(self.controller.assets)
+
+    async def test_ensure_asset_measurements_measures_a_re_ingested_asset_once_and_not_on_every_stroke(self):
+        # Arrange
+        self._add_measured_rock("old")
+
+        with (
+            mock.patch.object(controller_module, "asset_source_hash", return_value="new"),
+            mock.patch.object(controller_module, "read_asset_meters_per_unit", return_value=1.0),
+            mock.patch.object(
+                controller_module, "read_asset_natural_extent", return_value=(4.0, 5.0, 6.0)
+            ) as read_size,
+        ):
+            # Act
+            changed = [self.controller.ensure_asset_measurements() for _ in range(3)]
+
+        # Assert
+        self.assertEqual(changed, [True, False, False])
+        read_size.assert_called_once_with(_ROCK)
+
+    async def test_ensure_asset_measurements_without_an_ingestion_hash_keeps_the_measurement_it_has(self):
+        # Arrange - an asset whose sidecar is gone has no hash on any stroke, so it must not be measured on each
+        self._add_measured_rock("old")
+
+        with (
+            mock.patch.object(controller_module, "asset_source_hash", return_value=""),
+            mock.patch.object(controller_module, "read_asset_natural_extent") as read_size,
+        ):
+            # Act
+            changed = self.controller.ensure_asset_measurements()
+
+        # Assert
+        self.assertFalse(changed)
+        read_size.assert_not_called()
+        self.assertEqual(self.controller.assets[0].measured_hash, "old")
+
+    async def test_ensure_asset_measurements_of_an_unreadable_re_ingested_asset_keeps_the_old_measurement(self):
+        # Arrange - zeroing the measurement would resize the scatter already painted with it
+        self._add_measured_rock("old")
+
+        with (
+            mock.patch.object(controller_module, "asset_source_hash", return_value="new"),
+            mock.patch.object(
+                controller_module, "read_asset_natural_extent", return_value=(0.0, 0.0, 0.0)
+            ) as read_size,
+        ):
+            # Act
+            changed = [self.controller.ensure_asset_measurements() for _ in range(3)]
+
+        # Assert
+        self.assertEqual(changed, [False, False, False])
+        read_size.assert_called_once_with(_ROCK)
+        self.assertEqual(self.controller.assets[0].natural_extent, (1.0, 2.0, 3.0))
+
+    async def test_set_asset_texture_source_with_a_texture_outside_the_open_project_refuses_it_with_an_error(self):
+        # Arrange - the picked texture's siblings would be authored on placements as paths out of the project
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+        picked = "C:/another_project/assets/ingested/SubUSDs/textures/rock.a.rtex.dds"
+        status = self._subscribe(self.controller.subscribe_status_message)
+
+        with contextlib.ExitStack() as stack:
+            _patch_open_project(stack, picked)
+            resolve = stack.enter_context(mock.patch.object(controller_module, "resolve_asset_texture_set"))
+
+            # Act
+            updated = self.controller.set_asset_texture_source(_ROCK, picked)
+
+        # Assert
+        self.assertFalse(updated)
+        resolve.assert_not_called()
+        self.assertEqual(self.controller.assets[0].texture_source, "")
+        text, is_error = status.call_args.args
+        self.assertIn("rock.a.rtex.dds is outside the open project", text)
+        self.assertTrue(is_error)
+
+    async def test_set_asset_texture_source_judges_the_pick_against_the_stage_of_the_default_usd_context(self):
+        # Arrange
+        stage = Usd.Stage.CreateInMemory()
+        usd_context = _make_usd_context(stage)
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+        picked = "C:/project/assets/ingested/SubUSDs/textures/rock.a.rtex.dds"
+
+        with (
+            mock.patch.object(controller_module.omni.usd, "get_context", return_value=usd_context) as get_context,
+            mock.patch.object(controller_module, "asset_in_project", return_value=True) as in_project,
+        ):
+            # Act
+            self.controller.set_asset_texture_source(_ROCK, picked)
+
+        # Assert
+        get_context.assert_called_once_with("")
+        in_project.assert_called_once_with(stage, picked)
+
+    async def test_set_asset_texture_source_cleared_is_accepted_without_judging_it_against_the_project(self):
+        # Arrange - going back to auto-detection must stay possible whatever the picked texture was
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+
+        with mock.patch.object(controller_module, "asset_in_project", return_value=False) as in_project:
+            # Act
+            updated = self.controller.set_asset_texture_source(_ROCK, "")
+
+        # Assert
+        self.assertTrue(updated)
+        in_project.assert_not_called()
 
     async def test_set_asset_texture_source_re_resolves_with_the_picked_texture(self):
         # Arrange
@@ -1490,6 +1976,109 @@ class TestScatterBrushController(omni.kit.test.AsyncTestCase):
         text, is_error = status.call_args.args
         self.assertIn("rendering 8 prims, and was held back by its limit of 10 rendered prims", text)
         self.assertTrue(is_error)
+
+    async def test_flood_with_less_scene_room_than_its_own_limit_stops_at_the_scene_limit_and_says_so(self):
+        # Arrange - the scene holds 97 of the 100 rendered prims it may, so 3 placements still fit
+        stage = Usd.Stage.CreateInMemory()
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+        self.controller.update_settings(flood_max_instances=100, scene_prim_limit=100)
+        status = self._subscribe(self.controller.subscribe_status_message)
+        records = [_make_record(f"s_{index}") for index in range(5)]
+        scene = SceneScatterCost(placements=97, rendered_prims=97)
+
+        with contextlib.ExitStack() as stack:
+            patched = self._patch_flood_dependencies(stack, stage, generate_flood={"return_value": records})
+            stack.enter_context(mock.patch.object(controller_module, "scene_scatter_cost", return_value=scene))
+
+            # Act
+            count = self.controller.flood("", mock.Mock(), targets=[_make_target("mesh_A")])
+
+        # Assert
+        self.assertEqual(count, 3)
+        self.assertEqual(patched["execute"].call_args.kwargs["records"], records[:3])
+        text, is_error = status.call_args.args
+        self.assertIn("the scene is at its limit of 100 rendered scatter prims", text)
+        self.assertIn("Scene Limit", text)
+        self.assertTrue(is_error)
+
+    async def test_flood_on_a_replicated_target_counts_the_scene_room_in_rendered_prims(self):
+        # Arrange - 10 placements already render 90 prims, so 10 prims are left: 2 placements on a mesh of 5 instances
+        stage = Usd.Stage.CreateInMemory()
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+        self.controller.update_settings(flood_max_instances=100, scene_prim_limit=100)
+        records = [_make_record(f"s_{index}") for index in range(5)]
+        scene = SceneScatterCost(placements=10, rendered_prims=90)
+
+        with contextlib.ExitStack() as stack:
+            patched = self._patch_flood_dependencies(stack, stage, generate_flood={"return_value": records})
+            stack.enter_context(mock.patch.object(controller_module, "scene_scatter_cost", return_value=scene))
+
+            # Act
+            count = self.controller.flood("", mock.Mock(), targets=[_make_target("mesh_A", instance_count=5)])
+
+        # Assert
+        self.assertEqual(count, 2)
+        self.assertEqual(patched["generate_flood"].call_args.kwargs["max_records"], 2)
+        self.assertEqual(patched["execute"].call_args.kwargs["records"], records[:2])
+
+    async def test_flood_over_two_targets_shares_the_scene_room_between_them(self):
+        # Arrange - 6 prims are left: the first mesh, of 2 instances, takes 4 of them and leaves the second mesh 2
+        stage = Usd.Stage.CreateInMemory()
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+        self.controller.update_settings(flood_max_instances=100, scene_prim_limit=100)
+        first = [_make_record(f"a_{index}") for index in range(2)]
+        second = [_make_record(f"b_{index}") for index in range(4)]
+        scene = SceneScatterCost(placements=94, rendered_prims=94)
+        targets = [_make_target("mesh_A", instance_count=2), _make_target("mesh_B")]
+
+        with contextlib.ExitStack() as stack:
+            patched = self._patch_flood_dependencies(stack, stage, generate_flood={"side_effect": [first, second]})
+            stack.enter_context(mock.patch.object(controller_module, "scene_scatter_cost", return_value=scene))
+
+            # Act
+            count = self.controller.flood("", mock.Mock(), targets=targets)
+
+        # Assert
+        self.assertEqual(count, 4)
+        self.assertEqual([call.kwargs["max_records"] for call in patched["generate_flood"].call_args_list], [3, 2])
+        self.assertEqual([call.kwargs["records"] for call in patched["execute"].call_args_list], [first, second[:2]])
+
+    async def test_flood_with_the_scene_at_its_limit_places_nothing_and_says_why(self):
+        # Arrange
+        stage = Usd.Stage.CreateInMemory()
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+        self.controller.update_settings(flood_max_instances=100, scene_prim_limit=100)
+        status = self._subscribe(self.controller.subscribe_status_message)
+        scene = SceneScatterCost(placements=100, rendered_prims=100)
+
+        with contextlib.ExitStack() as stack:
+            patched = self._patch_flood_dependencies(stack, stage)
+            stack.enter_context(mock.patch.object(controller_module, "scene_scatter_cost", return_value=scene))
+
+            # Act
+            count = self.controller.flood("", mock.Mock(), targets=[_make_target("mesh_A")])
+
+        # Assert
+        self.assertEqual(count, 0)
+        patched["generate_flood"].assert_not_called()
+        text, is_error = status.call_args.args
+        self.assertIn("Flood placed nothing: the scene already holds 100 rendered scatter prims", text)
+        self.assertTrue(is_error)
+
+    async def test_apply_preset_keeps_the_scene_limit_the_user_set(self):
+        # Arrange - a preset describes a brush; how much a scene may hold is not the brush's to change
+        self.controller.update_settings(scene_prim_limit=900000)
+        self.preset_store.load.return_value = ScatterBrushSettings(
+            preset_name="Grass", radius=123.0, scene_prim_limit=400000
+        )
+
+        # Act
+        applied = self.controller.apply_preset("Grass")
+
+        # Assert
+        self.assertTrue(applied)
+        self.assertEqual(self.controller.settings.scene_prim_limit, 900000)
+        self.assertEqual(self.controller.settings.radius, 123.0)
 
     async def test_flood_that_generates_more_than_the_prim_limit_has_room_for_keeps_only_what_fits(self):
         # Arrange - room for 2 placements on 4 instances, and 5 samples survive padding and the surface angle
@@ -1773,6 +2362,82 @@ class TestScatterBrushController(omni.kit.test.AsyncTestCase):
         patched["execute"].assert_not_called()
         status_callback.assert_called_once()
         self.assertTrue(status_callback.call_args.args[1])
+
+    async def test_flood_with_an_asset_of_another_project_floods_with_the_other_assets_only(self):
+        # Arrange - a placement of the left-out asset would reference a file outside the open project
+        stage = Usd.Stage.CreateInMemory()
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+        self.controller.add_asset(_GRASS, up_axis=UpAxis.Z)
+
+        with contextlib.ExitStack() as stack:
+            patched = self._patch_flood_dependencies(
+                stack, stage, generate_flood={"return_value": [_make_record("s_1")]}
+            )
+            _patch_foreign_assets(stack, _GRASS)
+
+            # Act
+            self.controller.flood("", mock.Mock(), targets=[_make_target("mesh_A")])
+
+        # Assert
+        self.assertEqual([asset.path for asset in patched["generate_flood"].call_args.args[3]], [_ROCK])
+
+    async def test_flood_with_an_asset_of_another_project_says_so_in_front_of_what_it_placed(self):
+        # Arrange
+        stage = Usd.Stage.CreateInMemory()
+        self.controller.add_asset(_ROCK, up_axis=UpAxis.Z)
+        self.controller.add_asset(_GRASS, up_axis=UpAxis.Z)
+        status = self._subscribe(self.controller.subscribe_status_message)
+
+        with contextlib.ExitStack() as stack:
+            self._patch_flood_dependencies(stack, stage, generate_flood={"return_value": [_make_record("s_1")]})
+            _patch_foreign_assets(stack, _GRASS)
+
+            # Act
+            self.controller.flood("", mock.Mock(), targets=[_make_target("mesh_A")])
+
+        # Assert
+        text, is_error = status.call_args.args
+        self.assertTrue(text.startswith("grass.usd belongs to another project and was left out"))
+        self.assertTrue(text.endswith(". Flood placed 1 placement, rendering 1 prim"))
+        self.assertFalse(is_error)
+
+    async def test_flood_with_only_assets_of_another_project_places_nothing_and_posts_one_error(self):
+        # Arrange
+        stage = Usd.Stage.CreateInMemory()
+        self.controller.add_asset(_GRASS, up_axis=UpAxis.Z)
+        status = self._subscribe(self.controller.subscribe_status_message)
+
+        with contextlib.ExitStack() as stack:
+            patched = self._patch_flood_dependencies(stack, stage)
+            _patch_foreign_assets(stack, _GRASS)
+
+            # Act
+            count = self.controller.flood("", mock.Mock(), targets=[_make_target("mesh_A")])
+
+        # Assert
+        self.assertEqual(count, 0)
+        patched["generate_flood"].assert_not_called()
+        patched["execute"].assert_not_called()
+        status.assert_called_once()
+        text, is_error = status.call_args.args
+        self.assertIn("grass.usd belongs to another project", text)
+        self.assertTrue(is_error)
+
+    async def test_post_stroke_summary_after_a_flood_refused_for_foreign_assets_does_not_repeat_the_refusal(self):
+        # Arrange - the refused flood posts no summary of its own, so the next one must not inherit its error
+        stage = Usd.Stage.CreateInMemory()
+        self.controller.add_asset(_GRASS, up_axis=UpAxis.Z)
+        with contextlib.ExitStack() as stack:
+            self._patch_flood_dependencies(stack, stage)
+            _patch_foreign_assets(stack, _GRASS)
+            self.controller.flood("", mock.Mock(), targets=[_make_target("mesh_A")])
+        callback = self._subscribe(self.controller.subscribe_status_message)
+
+        # Act
+        self.controller.post_stroke_summary("Erased 2 placements")
+
+        # Assert
+        callback.assert_called_once_with("Erased 2 placements", False)
 
     async def test_flood_without_stage_returns_zero_and_posts_status(self):
         # Arrange
@@ -2258,6 +2923,42 @@ class TestControllerSelectionTurn(omni.kit.test.AsyncTestCase):
 
         # Act
         self.controller.set_selection_turn(scope, (0.0, 0.0, 45.0))
+
+        # Assert
+        self.assertEqual(seen, [])
+        del subscription
+
+    async def test_reset_selection_turn_after_a_turn_reads_that_scope_as_untouched(self):
+        # Arrange - a project opened again holds the same placement paths, so the scope that was turned comes back
+        scope = self._scope("grass")
+        self.controller.set_selection_turn(scope, (10.0, 20.0, 30.0))
+
+        # Act
+        self.controller.reset_selection_turn()
+
+        # Assert
+        self.assertEqual(self.controller.selection_turn(scope), (0.0, 0.0, 0.0))
+
+    async def test_reset_selection_turn_after_a_turn_tells_subscribers_that_nothing_is_turned(self):
+        # Arrange
+        self.controller.set_selection_turn(self._scope("grass"), (0.0, 0.0, 45.0))
+        seen = []
+        subscription = self.controller.subscribe_selection_turn_changed(lambda scope, turn: seen.append((scope, turn)))
+
+        # Act
+        self.controller.reset_selection_turn()
+
+        # Assert
+        self.assertEqual(seen, [(ReapplyScope(), (0.0, 0.0, 0.0))])
+        del subscription
+
+    async def test_reset_selection_turn_when_nothing_was_turned_tells_nobody(self):
+        # Arrange
+        seen = []
+        subscription = self.controller.subscribe_selection_turn_changed(lambda *args: seen.append(args))
+
+        # Act
+        self.controller.reset_selection_turn()
 
         # Assert
         self.assertEqual(seen, [])

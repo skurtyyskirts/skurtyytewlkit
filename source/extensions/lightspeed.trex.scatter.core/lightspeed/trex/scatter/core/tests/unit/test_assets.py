@@ -17,6 +17,7 @@
 
 __all__ = ["TestAssets"]
 
+import _winapi
 import tempfile
 from pathlib import Path
 from unittest import mock
@@ -421,3 +422,106 @@ class TestAssets(omni.kit.test.AsyncTestCase):
 
                     # Assert
                     self.assertIsNone(result)
+
+    async def test_asset_in_project_with_an_asset_inside_the_project_folder_returns_true(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            # The folder name holds a space, which the stage and the palette must not end up spelling differently.
+            project = Path(temp_dir) / "my proj"
+            project.mkdir()
+            stage = Usd.Stage.CreateNew((project / "mod.usda").as_posix())
+            inside = (project / "assets" / "ingested" / "rock.usd").as_posix()
+            cases = [
+                ("as the palette stores it", inside),
+                ("spelled in another case", inside.upper()),
+                ("with backslashes", inside.replace("/", "\\")),
+                ("a folder named like the dependencies folder", (project / "deps_old" / "rock.usd").as_posix()),
+            ]
+            for title, path in cases:
+                with self.subTest(title=title):
+                    # Arrange
+                    candidate = path
+
+                    # Act
+                    result = assets.asset_in_project(stage, candidate)
+
+                    # Assert
+                    self.assertTrue(result)
+
+    async def test_asset_in_project_reached_through_a_junction_of_the_project_folder_returns_true(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            # Arrange - the project wizard links the project folder into the game's mods folder, so one asset has
+            # two spellings: the one the project was opened through and the one the palette stored
+            directory = Path(temp_dir)
+            project = directory / "projects" / "proj"
+            (project / "assets" / "ingested").mkdir(parents=True)
+            asset = project / "assets" / "ingested" / "rock.usd"
+            asset.write_text("#usda 1.0\n", encoding="utf-8")
+            (directory / "game" / "mods").mkdir(parents=True)
+            link = directory / "game" / "mods" / "proj"
+            _winapi.CreateJunction(str(project), str(link))
+            stage = Usd.Stage.CreateNew((link / "mod.usda").as_posix())
+
+            # Act
+            result = assets.asset_in_project(stage, asset.as_posix())
+
+            # Assert
+            self.assertTrue(result)
+            stage = None
+
+    async def test_asset_in_project_reached_through_a_junction_decides_the_dependencies_folder_as_spelled(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            # Arrange - the dependencies folder is itself a junction, onto a folder that also holds the project
+            directory = Path(temp_dir)
+            game = directory / "game"
+            project = game / "mods" / "proj"
+            (project / "assets").mkdir(parents=True)
+            asset = project / "assets" / "rock.usd"
+            asset.write_text("#usda 1.0\n", encoding="utf-8")
+            _winapi.CreateJunction(str(game), str(project / "deps"))
+            stage = Usd.Stage.CreateNew((project / "mod.usda").as_posix())
+            through_deps = (project / "deps" / "mods" / "proj" / "assets" / "rock.usd").as_posix()
+
+            # Act
+            results = (assets.asset_in_project(stage, asset.as_posix()), assets.asset_in_project(stage, through_deps))
+
+            # Assert - the file itself is the project's; named through the dependencies folder, it is a dependency
+            self.assertEqual(results, (True, False))
+            stage = None
+
+    async def test_asset_in_project_with_an_asset_outside_the_project_folder_returns_false(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            directory = Path(temp_dir)
+            project = directory / "proj"
+            project.mkdir()
+            stage = Usd.Stage.CreateNew((project / "mod.usda").as_posix())
+            cases = [
+                ("another project", (directory / "other" / "assets" / "ingested" / "rock.usd").as_posix()),
+                # A plain substring test, as the asset replacement core runs, takes this one for the project's own.
+                ("a sibling named like the project", (directory / "proj2" / "assets" / "rock.usd").as_posix()),
+                ("the dependencies folder", (project / "deps" / "mods" / "other" / "rock.usd").as_posix()),
+                ("the dependencies folder in another case", (project / "DEPS" / "mods" / "rock.usd").as_posix()),
+            ]
+            for title, path in cases:
+                with self.subTest(title=title):
+                    # Arrange
+                    candidate = path
+
+                    # Act
+                    result = assets.asset_in_project(stage, candidate)
+
+                    # Assert
+                    self.assertFalse(result)
+
+    async def test_asset_in_project_without_a_saved_project_returns_true(self):
+        # A palette must stay usable before a project is saved: there is no project folder to be outside of yet.
+        cases = [("no stage", None), ("a stage that was never saved", Usd.Stage.CreateInMemory())]
+        for title, stage in cases:
+            with self.subTest(title=title):
+                # Arrange
+                path = "C:/another_project/assets/ingested/rock.usd"
+
+                # Act
+                result = assets.asset_in_project(stage, path)
+
+                # Assert
+                self.assertTrue(result)

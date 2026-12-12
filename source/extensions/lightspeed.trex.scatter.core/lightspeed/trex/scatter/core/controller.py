@@ -46,6 +46,7 @@ from pydantic import ValidationError
 
 from .assets import (
     asset_comparison_key,
+    asset_in_project,
     normalize_asset_path,
     read_asset_meters_per_unit,
     read_asset_natural_extent,
@@ -56,7 +57,7 @@ from .commands import ScatterStrokeCommand, ScatterStrokeKind
 from .instancing import instanced_points, instancers_of_selection
 from .materials import asset_source_hash, build_materials_payload, resolve_asset_texture_set
 from .picking import create_surface_picker
-from .placement import existing_placement_points, flood_sample_count, generate_flood
+from .placement import existing_placement_points, flood_sample_count, generate_flood, scene_scatter_cost
 from .presets import PresetStore, get_default_presets_directory
 from .geometry import MeshSurfaceCache
 from .reapply import ReapplyDriver, ReapplyScope, scope_of_placements
@@ -65,10 +66,12 @@ from .settings import (
     RANGE_PAIRS,
     ScatterAssetEntry,
     ScatterBrushSettings,
+    ScatterTextureSet,
     TargetMode,
     UpAxis,
     load_assets_from_carb,
     save_assets_to_carb,
+    scene_prim_room,
     stroke_prim_limit,
 )
 from .targets import (
@@ -86,6 +89,11 @@ _LOG_PREFIX = "[lightspeed.trex.scatter.core]"
 # samples, so drawing only as many as there is room for would leave a limited flood short of its limit, while drawing
 # everything the surface takes would compose thousands of placements to keep a handful.
 _FLOOD_OVERSAMPLE = 4
+# Key, among the stroke notes, of the one about assets of another project. The other notes are keyed by the palette
+# path of the asset they are about, so this one is spelled as a phrase rather than as anything a palette path holds.
+_FOREIGN_ASSETS_NOTE = "*assets of another project*"
+# Assets of another project a status names before it counts the rest, so the line stays readable.
+_FOREIGN_ASSETS_NAMED = 3
 
 
 class ScatterMode(Enum):
@@ -113,6 +121,17 @@ def _asset_signature(path: str) -> tuple[bool, str]:
     neither has happened, reading the file again fails the way it did the last time.
     """
     return OmniUrl(path).exists, asset_source_hash(path)
+
+
+def _found_no_textures(texture_set: ScatterTextureSet) -> bool:
+    """Return whether a texture set resolved to a failure: a reason, and no input from the brush or the asset."""
+    return bool(texture_set.reason) and not texture_set.overrides and not texture_set.assigned
+
+
+def _context_stage(usd_context_name: str) -> Usd.Stage | None:
+    """Return the stage open in a USD context, or None when the context does not exist or has no stage open."""
+    usd_context = omni.usd.get_context(usd_context_name)
+    return None if usd_context is None else usd_context.get_stage()
 
 
 def _with_ranges_ordered(current: dict, updates: dict) -> dict:
@@ -176,7 +195,11 @@ class ScatterBrushController:
         self._stroke_index = 0
         # Paths already reported as disagreeing with their file, so a stroke does not repeat the warning.
         self._up_axis_warned: set[str] = set()
-        # Up-axis mismatches reported since the last stroke summary, by asset path, for that summary to repeat.
+        # Per palette path, the asset signature and the palette up axis an entry was last found to agree with its
+        # file at, so a stroke only opens the file again once the asset was ingested again or its up axis was set.
+        self._up_axis_checked: dict[str, tuple[tuple[bool, str], UpAxis]] = {}
+        # What was reported about the palette since the last stroke summary, for that summary to repeat: up-axis
+        # mismatches by asset path, and the assets of another project under ``_FOREIGN_ASSETS_NOTE``.
         self._stroke_notes: dict[str, str] = {}
         # Per palette path, the signature of the asset when its textures or its measurement last failed to resolve,
         # so a stroke does not read a file again that would fail the same way.
@@ -295,11 +318,14 @@ class ScatterBrushController:
             return False
         if up_axis is None:
             up_axis = read_asset_up_axis(normalized)
+        # Read before the asset is measured, so an ingestion landing in between is measured again rather than missed.
+        source_hash = asset_source_hash(normalized)
         entry = ScatterAssetEntry(
             path=normalized,
             up_axis=up_axis,
             meters_per_unit=read_asset_meters_per_unit(normalized),
             natural_extent=read_asset_natural_extent(normalized),
+            measured_hash=source_hash,
         )
         entry.textures = resolve_asset_texture_set(normalized)
         self._assets.append(entry)
@@ -314,11 +340,16 @@ class ScatterBrushController:
             return False
         self._assets.remove(entry)
         self._stroke_notes.pop(entry.path, None)
+        # Removing an asset of another project answers the note about them, so the next stroke judges the palette
+        # again instead of a summary repeating what is no longer so.
+        self._stroke_notes.pop(_FOREIGN_ASSETS_NOTE, None)
         self._assets_changed()
         return True
 
     def set_asset_enabled(self, path: str, enabled: bool) -> bool:
         """Enable or disable a palette entry. Returns False when the path is unknown."""
+        # Disabling an asset of another project answers the note about them, as removing it does.
+        self._stroke_notes.pop(_FOREIGN_ASSETS_NOTE, None)
         return self._update_asset(path, "enabled", enabled)
 
     def set_asset_weight(self, path: str, weight: float) -> bool:
@@ -337,18 +368,29 @@ class ScatterBrushController:
         """Point a palette entry at a texture set instead of auto-detecting one, or clear the override with "".
 
         The picked texture's siblings become the only candidates, which is how an asset whose textures are named after
-        something else gets them assigned. Returns False when the path is unknown.
+        something else gets them assigned. Returns False when the path is unknown, or when the texture lies outside
+        the open project: its siblings would be authored on placements as paths that lead out of the project.
         """
         entry = self._find_asset(path)
         if entry is None:
             return False
-        entry.texture_source = normalize_asset_path(texture_path)
+        texture_source = normalize_asset_path(texture_path)
+        # Judged against the default USD context, the one a project is opened in (``Contexts.STAGE_CRAFT``). Only a
+        # new pick is judged: a source persisted with the palette may belong to a project that is opened again.
+        if texture_source and not asset_in_project(_context_stage(""), texture_source):
+            self.post_status(
+                f"{_asset_display_name(texture_source)} is outside the open project, so its texture set was not "
+                "assigned; pick a texture that was ingested into this project",
+                is_error=True,
+            )
+            return False
+        entry.texture_source = texture_source
         entry.textures = resolve_asset_texture_set(entry.path, entry.texture_source)
         self._report_texture_set(entry)
         self._assets_changed()
         return True
 
-    def ensure_asset_textures(self) -> bool:
+    def ensure_asset_textures(self, *, retry_unresolved: bool = False) -> bool:
         """Resolve the texture set of every palette entry that has none or whose asset was re-ingested.
 
         Entries restored from carb never went through ``add_asset``, so this is what fills them in. Call it when the
@@ -358,13 +400,19 @@ class ScatterBrushController:
         and only an entry whose texture set actually changed counts as changed. This runs on every stroke, and a
         change is persisted and broadcast to the window and the live-edit driver.
 
+        Args:
+            retry_unresolved: Also resolve again every entry whose set found nothing: a reason, and no input from
+                the brush or from the asset itself. Ingesting textures leaves the hash of the asset they belong to
+                as it was, so without this an asset added before its textures never receives them in that session.
+
         Returns:
             Whether any entry changed.
         """
         changed = False
         for entry in self._assets:
             texture_set = entry.textures
-            if texture_set is not None and texture_set.source_hash == asset_source_hash(entry.path):
+            retry = retry_unresolved and texture_set is not None and _found_no_textures(texture_set)
+            if texture_set is not None and not retry and texture_set.source_hash == asset_source_hash(entry.path):
                 continue
             signature = _asset_signature(entry.path)
             if texture_set is None and self._unresolved_textures.get(entry.path) == signature:
@@ -383,11 +431,12 @@ class ScatterBrushController:
         return changed
 
     def ensure_asset_measurements(self) -> bool:
-        """Read the unit scale and natural size of every palette entry that has none.
+        """Read the unit scale and natural size of every palette entry that has none or whose asset was re-ingested.
 
         Entries restored from carb never went through ``add_asset``, so this is what fills them in. Without a
         measurement the brush cannot turn a target height into a scale, so an unmeasured asset falls back to its own
-        size instead of being placed at the height the user asked for.
+        size instead of being placed at the height the user asked for. An asset ingested again can hold another mesh
+        or another unit scale, so a measurement taken at another ingestion hash is taken again.
 
         An entry that could not be measured is only measured again once its file appears or is re-ingested, because
         this runs on every stroke and an attempt can open the whole asset.
@@ -398,7 +447,11 @@ class ScatterBrushController:
         changed = False
         for entry in self._assets:
             if entry.natural_extent != (0.0, 0.0, 0.0):
-                continue
+                source_hash = asset_source_hash(entry.path)
+                # An asset without ingestion metadata has no hash to compare, on this stroke and on every one after
+                # it, so its measurement stands rather than being taken again each time.
+                if not source_hash or source_hash == entry.measured_hash:
+                    continue
             signature = _asset_signature(entry.path)
             if self._unmeasured.get(entry.path) == signature:
                 continue
@@ -406,12 +459,15 @@ class ScatterBrushController:
             if extent == (0.0, 0.0, 0.0):
                 # Left unmeasured rather than recorded as measured-and-empty, so it is measured again once the file
                 # changes. Staying silent is deliberate: this runs on every stroke, and an asset that is simply gone
-                # is already reported by the palette.
+                # is already reported by the palette. An entry measured at an earlier ingestion keeps that
+                # measurement: zeroing it would resize the scatter already painted with it through a live re-apply.
                 self._unmeasured[entry.path] = signature
                 continue
             self._unmeasured.pop(entry.path, None)
             entry.meters_per_unit = read_asset_meters_per_unit(entry.path)
             entry.natural_extent = extent
+            # The hash read before the file was measured, so an ingestion landing in between is measured again.
+            entry.measured_hash = signature[1]
             changed = True
         if changed:
             self._assets_changed()
@@ -424,6 +480,10 @@ class ScatterBrushController:
         side, which looks like a brush fault rather than a palette setting. Files that author no axis are left alone,
         because there is nothing to disagree with.
 
+        An entry found to agree with its file is not read again until the asset is re-ingested, appears or goes
+        missing, or the entry's up axis is set: this runs at the start of every stroke and flood, and reading the
+        axis opens the asset's layer.
+
         Returns:
             The paths reported by this call; each path is reported once until its up axis is set again.
         """
@@ -431,8 +491,12 @@ class ScatterBrushController:
         for entry in self._assets:
             if entry.path in self._up_axis_warned:
                 continue
+            checked = (_asset_signature(entry.path), entry.up_axis)
+            if self._up_axis_checked.get(entry.path) == checked:
+                continue
             authored = read_authored_asset_up_axis(entry.path)
             if authored is None or authored == entry.up_axis:
+                self._up_axis_checked[entry.path] = checked
                 continue
             self._up_axis_warned.add(entry.path)
             reported.append(entry.path)
@@ -473,6 +537,71 @@ class ScatterBrushController:
         """Copy of the enabled palette entries in palette order."""
         return [entry.model_copy() for entry in self._assets if entry.enabled]
 
+    def paintable_assets(self, usd_context_name: str) -> list[ScatterAssetEntry]:
+        """Copy of the enabled palette entries that belong to the project open in a USD context, in palette order.
+
+        The palette is kept from one project to the next, so it can hold assets that were added in another project.
+        Those stay in the palette, for when that project is opened again, and are left out of what is painted here:
+        see ``asset_in_project``.
+
+        Args:
+            usd_context_name: USD context whose open project decides.
+
+        Returns:
+            The entries a stroke or a flood may paint with; every enabled entry while no saved project is open.
+        """
+        stage = _context_stage(usd_context_name)
+        return [entry.model_copy() for entry in self._assets if entry.enabled and asset_in_project(stage, entry.path)]
+
+    def foreign_assets(self, usd_context_name: str) -> list[ScatterAssetEntry]:
+        """Copy of the enabled palette entries that belong to another project than the one open in a USD context.
+
+        Args:
+            usd_context_name: USD context whose open project decides.
+
+        Returns:
+            The entries ``paintable_assets`` leaves out, in palette order; none while no saved project is open.
+        """
+        stage = _context_stage(usd_context_name)
+        return [
+            entry.model_copy() for entry in self._assets if entry.enabled and not asset_in_project(stage, entry.path)
+        ]
+
+    def report_foreign_assets(self, usd_context_name: str) -> int:
+        """Say which enabled palette entries are left out because they belong to another project.
+
+        One status names them and says how to bring them into the open project; it is an error when it leaves
+        nothing to paint with. Like an up-axis mismatch it is kept for the summary of the stroke or the flood it is
+        reported at the start of, which would otherwise replace it on the status line.
+
+        Args:
+            usd_context_name: USD context whose open project decides.
+
+        Returns:
+            How many enabled entries were left out.
+        """
+        foreign = self.foreign_assets(usd_context_name)
+        if not foreign:
+            # A note left by an earlier stroke would otherwise be repeated after the palette was put right.
+            self._stroke_notes.pop(_FOREIGN_ASSETS_NOTE, None)
+            return 0
+        listed = [_asset_display_name(entry.path) for entry in foreign[:_FOREIGN_ASSETS_NAMED]]
+        if len(foreign) > _FOREIGN_ASSETS_NAMED:
+            listed.append(f"{len(foreign) - _FOREIGN_ASSETS_NAMED} more")
+        names = listed[0] if len(listed) == 1 else f"{', '.join(listed[:-1])} and {listed[-1]}"
+        if len(foreign) == 1:
+            left_out = "belongs to another project and was left out"
+            fix = "add it again with ASSETS > Add, which offers to copy it into this project"
+        else:
+            left_out = "belong to another project and were left out"
+            fix = "add them again with ASSETS > Add, which offers to copy them into this project"
+        nothing_left = not self.paintable_assets(usd_context_name)
+        consequence = ", so there is nothing to paint with" if nothing_left else ""
+        message = f"{names} {left_out}{consequence}; {fix}"
+        self._stroke_notes[_FOREIGN_ASSETS_NOTE] = message
+        self.post_status(message, is_error=nothing_left)
+        return len(foreign)
+
     def preset_names(self) -> list[str]:
         """Sorted names of the stored presets."""
         return self._presets.list_names()
@@ -496,13 +625,19 @@ class ScatterBrushController:
 
         ``edit_selection_live`` keeps its current value: a preset describes a brush, and a preset saved with live
         editing on would otherwise turn it back on and rewrite the selected scatter in the same step.
+        ``scene_prim_limit`` keeps its current value as well: how much scatter a scene may hold belongs to the scene
+        and the machine, and every preset saved before the limit existed would otherwise put it back to the default.
         """
         try:
             settings = self._presets.load(name)
         except ValueError as exc:
             self.post_status(f"Cannot load preset '{name}': {exc}", is_error=True)
             return False
-        self.replace_settings(settings.model_copy(update={"edit_selection_live": self._settings.edit_selection_live}))
+        kept = {
+            "edit_selection_live": self._settings.edit_selection_live,
+            "scene_prim_limit": self._settings.scene_prim_limit,
+        }
+        self.replace_settings(settings.model_copy(update=kept))
         return True
 
     def save_preset(self, name: str | None = None) -> bool:
@@ -602,7 +737,8 @@ class ScatterBrushController:
 
         Without explicit targets the anchor prototype (in anchor target mode) or the selected prototypes are used,
         each resolved through its canonical instance and capture mesh. ``flood_max_instances`` caps the total across
-        all targets. Returns the number of placements created; problems are reported through status messages.
+        all targets. Enabled assets that belong to another project than the open one are reported and left out.
+        Returns the number of placements created; problems are reported through status messages.
         """
         usd_context = omni.usd.get_context(usd_context_name)
         stage = usd_context.get_stage()
@@ -613,9 +749,14 @@ class ScatterBrushController:
         self.ensure_asset_textures()
         self.ensure_asset_measurements()
         self.report_mismatched_asset_up_axes()
-        assets = self.enabled_assets()
+        left_out = self.report_foreign_assets(usd_context_name)
+        assets = self.paintable_assets(usd_context_name)
         if not assets:
-            self.post_status("Add and enable at least one asset before flooding", is_error=True)
+            if left_out:
+                # The error naming them is on the status line, and no summary follows this flood to repeat it.
+                self._stroke_notes.pop(_FOREIGN_ASSETS_NOTE, None)
+            else:
+                self.post_status("Add and enable at least one asset before flooding", is_error=True)
             return 0
         if targets is None:
             targets = self._default_flood_targets(stage, usd_context)
@@ -735,6 +876,15 @@ class ScatterBrushController:
         self._selection_turn_scope = scope
         self._selection_turn = value
         self.__on_selection_turn_changed(scope, value)
+
+    def reset_selection_turn(self) -> None:
+        """Forget which scope was turned and by how much, telling everyone showing it when that changes anything.
+
+        The record is of one opened stage. A project that is closed and opened again holds the same placement
+        paths, so the selection made in it equals the scope turned before, and would read back a turn that the
+        placements now on the stage were never given.
+        """
+        self.set_selection_turn(ReapplyScope(), (0.0, 0.0, 0.0))
 
     def subscribe_selection_turn_changed(self, fn: Callable[[ReapplyScope, tuple], None]) -> EventSubscription:
         """Subscribe to the turn a patch has been given; the subscription ends when the returned object is released."""
@@ -939,7 +1089,7 @@ class ScatterBrushController:
         texture_set = entry.textures
         if texture_set is None:
             return
-        if texture_set.overrides or texture_set.assigned or not texture_set.reason:
+        if not _found_no_textures(texture_set):
             # Nothing to say: the asset either got its textures or already had them. Which maps a texture set does
             # not contain is shown in the row's tooltip rather than announced, because no asset carries every input
             # AperturePBR declares and saying so on every add would be pure noise.
@@ -954,7 +1104,22 @@ class ScatterBrushController:
         """
         placements = f"{outcome.placed:,} placement{'s' if outcome.placed != 1 else ''}"
         prims = f"{outcome.rendered_prims:,} prim{'s' if outcome.rendered_prims != 1 else ''}"
-        if outcome.limited and not outcome.placed:
+        if outcome.limited and outcome.scene_limited:
+            # The scene limit, not the flood's own, is what would have to be raised, so it is the one named.
+            raise_it = "Erase scatter the scene can do without, or raise Target > Scene Limit"
+            if outcome.placed:
+                self.post_stroke_summary(
+                    f"Flood placed {placements}, rendering {prims}, and stopped because the scene is at its limit "
+                    f"of {outcome.scene_prim_limit:,} rendered scatter prims. {raise_it}",
+                    is_error=True,
+                )
+            else:
+                self.post_stroke_summary(
+                    f"Flood placed nothing: the scene already holds {outcome.scene_rendered_prims:,} rendered "
+                    f"scatter prims and its limit is {outcome.scene_prim_limit:,}. {raise_it}",
+                    is_error=True,
+                )
+        elif outcome.limited and not outcome.placed:
             self.post_stroke_summary(
                 "Flood placed nothing: one placement on the target renders on more instances than the flood's limit "
                 f"of {outcome.prim_limit:,} rendered prims allows. Raise Target > Prim Budget to flood it",
@@ -1005,13 +1170,21 @@ class FloodOutcome:
             it was authored under.
         limited: Whether the prim limit, rather than the surfaces or ``flood_max_instances``, decided how many
             placements at least one target received: it was filled up to the limit, or had no room left at all.
-        prim_limit: Rendered prims the flood was allowed, from ``stroke_prim_limit``.
+        prim_limit: Rendered prims the flood was allowed: ``stroke_prim_limit``, or what the stage had left under
+            the scene limit when that was less.
+        scene_limited: Whether ``prim_limit`` is what the stage had left under ``scene_prim_limit``, so that a
+            report names the setting that would have let the flood place more.
+        scene_prim_limit: ``scene_prim_limit`` the flood was measured against.
+        scene_rendered_prims: Prims all the scatter on the stage renders once the flood is done.
     """
 
     placed: int = 0
     rendered_prims: int = 0
     limited: bool = False
     prim_limit: int = 0
+    scene_limited: bool = False
+    scene_prim_limit: int = 0
+    scene_rendered_prims: int = 0
 
 
 def flood_targets(
@@ -1034,7 +1207,8 @@ def flood_targets(
     Two caps bound a flood. ``settings.flood_max_instances`` is the number of samples it may draw, shared by the
     targets in order. ``stroke_prim_limit`` is the number of prims its placements may render, which is what a
     prototype with many instances runs into first, since each placement under it renders once per instance; a target
-    that would pass it keeps only the placements there is room for.
+    that would pass it keeps only the placements there is room for. A stage whose scatter is close to
+    ``settings.scene_prim_limit`` leaves the flood only the room it has left, counted once before the first target.
 
     Args:
         stage: Stage the targets belong to.
@@ -1054,6 +1228,12 @@ def flood_targets(
     stage_up = stage_up_axis(stage)
     stage_units = stage_meters_per_unit(stage)
     prim_limit = stroke_prim_limit(settings.prim_budget)
+    # Counted once, before the first target: the count walks every prototype, and only this flood adds scatter now.
+    scene_prims_at_start = scene_scatter_cost(stage).rendered_prims
+    scene_room = scene_prim_room(scene_prims_at_start, settings.scene_prim_limit)
+    scene_limited = scene_room < prim_limit
+    if scene_limited:
+        prim_limit = scene_room
     remaining = settings.flood_max_instances
     placed = 0
     rendered_prims = 0
@@ -1088,6 +1268,8 @@ def flood_targets(
             stage_units,
             layer,
             min(wanted, room * _FLOOD_OVERSAMPLE),
+            # Only what there is room for is composed; the oversampling is there for the samples that are rejected.
+            max_records=room if room < wanted else None,
         )
         if room < wanted and len(records) >= room:
             # The samples are drawn independently of one another, so the first of them cover the surface as evenly
@@ -1107,7 +1289,15 @@ def flood_targets(
         placed += len(records)
         remaining -= len(records)
         rendered_prims += len(records) * replicas
-    return FloodOutcome(placed=placed, rendered_prims=rendered_prims, limited=limited, prim_limit=prim_limit)
+    return FloodOutcome(
+        placed=placed,
+        rendered_prims=rendered_prims,
+        limited=limited,
+        prim_limit=prim_limit,
+        scene_limited=scene_limited,
+        scene_prim_limit=settings.scene_prim_limit,
+        scene_rendered_prims=scene_prims_at_start + rendered_prims,
+    )
 
 
 _DRIVERS: dict[str, ReapplyDriver] = {}

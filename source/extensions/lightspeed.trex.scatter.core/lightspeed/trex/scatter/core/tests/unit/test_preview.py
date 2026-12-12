@@ -17,12 +17,15 @@
 
 import pathlib
 import tempfile
+from unittest import mock
 
 import numpy as np
 import omni.kit.app
 import omni.kit.test
 import omni.usd
+from lightspeed.trex.scatter.core import preview as preview_module
 from lightspeed.trex.scatter.core.constants import CONTAINER_PREFIX, INSTANCER_PREFIX, IS_REMIX_SCATTER_ATTR
+from lightspeed.trex.scatter.core.geometry import MeshSurfaceCache
 from lightspeed.trex.scatter.core.instancing import (
     InstancedEraser,
     instancers_of_selection,
@@ -207,6 +210,106 @@ class TestSyncInstancerPreview(omni.kit.test.AsyncTestCase):
             {"e_000000000000": (9.0, 9.0, 9.0), "e_000000000001": (2.0, 2.0, 2.0), "e_000000000002": (9.0, 9.0, 9.0)},
         )
 
+    def _pace_every_sync(self) -> None:
+        """Make a sync of any size answer to its deadline, as only one of thousands of entries does otherwise."""
+        patcher = mock.patch.object(preview_module, "_PACE_ABOVE_ENTRIES", 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def test_a_sync_of_a_stroke_sized_change_authors_all_of_it_whatever_the_deadline(self):
+        # Arrange - spread over updates, the stroke just merged would vanish and grow back at every stroke painted
+        author_placements(self._layer, _records(self._asset, 5))
+        merge_loose_placements(self._layer, self._stage)
+
+        # Act
+        state = sync_instancer_preview(self._stage, self._session, _INSTANCER_PATH, deadline=-1.0)
+
+        # Assert
+        self.assertTrue(state.complete)
+        self.assertEqual(len(self._session.GetPrimAtPath(preview_path_for(_INSTANCER_PATH)).nameChildren), 5)
+
+    async def test_resuming_a_sync_cut_short_finishes_it_without_reading_the_instancer_again(self):
+        # Arrange - reading a large instancer costs more than an update may spend, so it is read once
+        self._pace_every_sync()
+        author_placements(self._layer, _records(self._asset, 5))
+        loose = self._blade_transforms(_CONTAINER_PATH)
+        merge_loose_placements(self._layer, self._stage)
+        state = sync_instancer_preview(self._stage, self._session, _INSTANCER_PATH, deadline=-1.0)
+
+        # Act
+        with mock.patch.object(preview_module, "_read_entries") as read_entries:
+            resumes = 0
+            while not state.complete:
+                state = preview_module.resume_instancer_preview(self._session, _INSTANCER_PATH, state, deadline=-1.0)
+                resumes += 1
+
+        # Assert - one blade per resume, every blade where its placement stood, and the instancer never read
+        read_entries.assert_not_called()
+        shown = self._blade_transforms(str(preview_path_for(_INSTANCER_PATH)))
+        self.assertEqual(resumes, 4)
+        self.assertEqual(len(shown), 5)
+        for name, matrix in loose.items():
+            self.assertTrue(Gf.IsClose(shown[f"e_{name[2:]}"], matrix, 1e-6), name)
+
+    async def test_a_sync_out_of_time_authors_one_blade_and_says_the_stand_in_is_not_complete(self):
+        # Arrange - a deadline already behind the clock leaves a sync time for nothing but the progress it must make
+        self._pace_every_sync()
+        author_placements(self._layer, _records(self._asset, 5))
+        merge_loose_placements(self._layer, self._stage)
+
+        # Act
+        state = sync_instancer_preview(self._stage, self._session, _INSTANCER_PATH, deadline=-1.0)
+
+        # Assert
+        container = self._session.GetPrimAtPath(preview_path_for(_INSTANCER_PATH))
+        self.assertEqual(len(container.nameChildren), 1)
+        self.assertEqual(len(state.ids), 1)
+        self.assertFalse(state.complete)
+
+    async def test_syncs_cut_short_by_their_deadline_end_up_showing_what_one_whole_sync_shows(self):
+        # Arrange
+        self._pace_every_sync()
+        author_placements(self._layer, _records(self._asset, 5))
+        loose = self._blade_transforms(_CONTAINER_PATH)
+        merge_loose_placements(self._layer, self._stage)
+        state = sync_instancer_preview(self._stage, self._session, _INSTANCER_PATH, deadline=-1.0)
+
+        # Act
+        syncs = 1
+        while not state.complete:
+            state = sync_instancer_preview(self._stage, self._session, _INSTANCER_PATH, state, deadline=-1.0)
+            syncs += 1
+
+        # Assert - one blade per sync, and every blade where its placement stood
+        shown = self._blade_transforms(str(preview_path_for(_INSTANCER_PATH)))
+        self.assertEqual(syncs, 5)
+        self.assertEqual(len(shown), 5)
+        for name, matrix in loose.items():
+            self.assertTrue(Gf.IsClose(shown[f"e_{name[2:]}"], matrix, 1e-6), name)
+
+    async def test_a_sync_cut_short_keeps_showing_a_changed_blade_as_it_was_until_its_turn_comes(self):
+        # Arrange - every blade is shown, then two of them change and the next sync has time for one
+        self._pace_every_sync()
+        author_placements(self._layer, _records(self._asset, 3))
+        merge_loose_placements(self._layer, self._stage)
+        state = sync_instancer_preview(self._stage, self._session, _INSTANCER_PATH)
+        instancer = self._layer.GetPrimAtPath(_INSTANCER_PATH)
+        scales = np.array(instancer.attributes["scales"].default)
+        scales[0] = (2.0, 2.0, 2.0)
+        scales[2] = (3.0, 3.0, 3.0)
+        instancer.attributes["scales"].default = Vt.Vec3fArray.FromNumpy(scales)
+
+        # Act
+        partial = sync_instancer_preview(self._stage, self._session, _INSTANCER_PATH, state, deadline=-1.0)
+
+        # Assert - all three are still drawn, and what is recorded as shown is what each one really shows
+        container_path = preview_path_for(_INSTANCER_PATH)
+        self.assertFalse(partial.complete)
+        self.assertEqual(sorted(partial.ids.tolist()), [0, 1, 2])
+        for entry_id, values in zip(partial.ids.tolist(), partial.values):
+            spec = self._session.GetPrimAtPath(container_path.AppendChild(f"e_{entry_id:012x}"))
+            self.assertEqual(tuple(spec.attributes["xformOp:scale"].default), tuple(np.float32(values[6:9])))
+
     async def test_a_sync_after_the_instancer_is_gone_removes_the_stand_in_and_the_hiding(self):
         # Arrange
         author_placements(self._layer, _records(self._asset, 3))
@@ -288,6 +391,95 @@ class TestInstancerViewportPreview(omni.kit.test.AsyncTestCase):
         self.assertIsNotNone(container)
         self.assertEqual(len(container.nameChildren), 4)
         self.assertIn(Sdf.Path(_INSTANCER_PATH), self._preview.shown_instancers)
+
+    async def test_a_stand_in_too_large_for_one_update_is_finished_over_the_updates_that_follow(self):
+        # Arrange - a clock that is always past the budget leaves each update time for a single blade
+        layer = self._stage.GetRootLayer()
+        author_placements(layer, _records(self._asset, 4))
+        ticks = iter(range(10**6))
+        with (
+            mock.patch.object(preview_module, "_clock", side_effect=lambda: float(next(ticks))),
+            # Four blades stand in for the tens of thousands that are paced at all.
+            mock.patch.object(preview_module, "_PACE_ABOVE_ENTRIES", 0),
+        ):
+            merge_loose_placements(layer, self._stage)
+            await omni.kit.app.get_app().next_update_async()
+            await omni.kit.app.get_app().next_update_async()
+            container = self._stage.GetSessionLayer().GetPrimAtPath(preview_path_for(_INSTANCER_PATH))
+            after_first_updates = len(container.nameChildren)
+
+            # Act
+            await self._updates(6)
+
+        # Assert
+        self.assertLess(after_first_updates, 4)
+        self.assertEqual(len(container.nameChildren), 4)
+
+    async def test_a_resync_of_the_capture_meshes_leaves_stand_ins_that_are_already_right_alone(self):
+        # Arrange - a marker written over a blade survives only if the blade is not authored again
+        layer = self._stage.GetRootLayer()
+        author_placements(layer, _records(self._asset, 3))
+        merge_loose_placements(layer, self._stage)
+        await self._updates()
+        blade = preview_path_for(_INSTANCER_PATH).AppendChild("e_000000000001")
+        self._stage.GetSessionLayer().GetPrimAtPath(blade).attributes["xformOp:scale"].default = Gf.Vec3f(9.0)
+
+        # Act - what muting or adding a layer does: everything under the capture's meshes is composed again
+        Sdf.CreatePrimInLayer(layer, "/RootNode/meshes").typeName = "Scope"
+        await self._updates()
+
+        # Assert
+        spec = self._stage.GetSessionLayer().GetPrimAtPath(blade)
+        self.assertEqual(tuple(spec.attributes["xformOp:scale"].default), (9.0, 9.0, 9.0))
+
+    async def test_an_instancer_whose_stand_in_fails_does_not_keep_the_others_from_being_shown(self):
+        # Arrange - two patches on one mesh; the stand-in of the one synced first cannot be built
+        layer = self._stage.GetRootLayer()
+        author_placements(layer, _records(self._asset, 2))
+        other = [
+            PlacementRecord(**{**vars(record), "container_path": f"{_PROTOTYPE_ROOT}/{CONTAINER_PREFIX}other"})
+            for record in _records(self._asset, 2, start=10)
+        ]
+        author_placements(layer, other)
+        real_sync = preview_module.sync_instancer_preview
+
+        def failing_for_default(stage, session, path, *args, **kwargs):
+            if str(path) == _INSTANCER_PATH:
+                raise RuntimeError("cannot build this stand-in")
+            return real_sync(stage, session, path, *args, **kwargs)
+
+        with (
+            mock.patch.object(preview_module, "sync_instancer_preview", side_effect=failing_for_default),
+            # The failure is reported, which the test runner would otherwise count against the run.
+            mock.patch.object(preview_module.carb, "log_error") as log_error,
+        ):
+            # Act
+            merge_loose_placements(layer, self._stage)
+            await self._updates()
+
+        # Assert
+        other_instancer = Sdf.Path(f"{_PROTOTYPE_ROOT}/{INSTANCER_PREFIX}other")
+        self.assertIn(_INSTANCER_PATH, log_error.call_args.args[0])
+        self.assertEqual(self._preview.shown_instancers, [other_instancer])
+        self.assertEqual(
+            len(self._stage.GetSessionLayer().GetPrimAtPath(preview_path_for(other_instancer)).nameChildren), 2
+        )
+
+    async def test_closing_the_stage_releases_it_from_a_cache_that_nothing_is_querying(self):
+        # Arrange - a cache that was asked about the open stage holds it, and nothing will ask it anything again
+        cache = MeshSurfaceCache(self._context.get_stage)
+        cache.get(_PROTOTYPE_ROOT)
+        held = cache._stage is not None
+
+        # Act
+        await self._context.close_stage_async()
+
+        # Assert
+        self.assertTrue(held)
+        self.assertIsNone(cache._stage)
+        self.assertIsNone(cache._subscription)
+        cache.destroy()
+        await self._context.new_stage_async()
 
     async def test_destroy_takes_the_stand_in_back_out_of_the_session_layer(self):
         # Arrange

@@ -653,5 +653,6 @@ class ScatterAssetListWidget:
         """Re-list the ingested models when a project opens."""
         if event.type == int(omni.usd.StageEventType.OPENED):
             self.refresh_ingested_models()
-            # A different project means different ingested textures, so every cached texture set is suspect.
-            self._controller.ensure_asset_textures()
+            # A different project means different ingested textures, so every cached texture set is suspect, and one
+            # that found nothing in the last project is looked for again in this one.
+            self._controller.ensure_asset_textures(retry_unresolved=True)

@@ -31,6 +31,7 @@ from lightspeed.trex.scatter.core import (
     EraseScope,
     Falloff,
     MeshSurfaceCache,
+    PrimBudgetStatus,
     ReapplyScope,
     ScaleMode,
     ScatterBrushSettings,
@@ -40,6 +41,8 @@ from lightspeed.trex.scatter.core import (
     get_reapply_driver,
     get_scatter_brush_controller,
     instance_count,
+    scene_prim_room,
+    scene_prim_status,
     scene_scatter_cost,
     selected_prototypes,
     stroke_prim_limit,
@@ -225,6 +228,8 @@ class ScatterPane(_WorkspaceWidget):
         self._instance_warning_label: ui.Label | None = None
         self._live_edit_label: ui.Label | None = None
         self._instancing_label: ui.Label | None = None
+        # What the scatter on the stage added up to when it was last counted, or None before the first count.
+        self._scene_cost = None
         self._instancing_scope: ReapplyScope | None = None
         self._instance_all_button: ui.Button | None = None
         self._split_button: ui.Button | None = None
@@ -686,7 +691,7 @@ class ScatterPane(_WorkspaceWidget):
                         tooltip=(
                             "Most prims one flood adds: the flood cap, multiplied in Anchor mode by the number of "
                             "instances that show the anchor prototype, and never more than five times the Prim "
-                            "Budget."
+                            "Budget or than the scene has left under its Scene Limit."
                         ),
                     )
                 budget_tooltip = (
@@ -700,6 +705,18 @@ class ScatterPane(_WorkspaceWidget):
                 with ui.HStack(height=self._ROW_HEIGHT, spacing=self._SPACING_MD):
                     ui.Label("Prim Budget", width=self._LABEL_WIDTH, tooltip=budget_tooltip)
                     self.__build_int_field("prim_budget", "scatter_prim_budget", 500, budget_tooltip)
+                scene_tooltip = (
+                    "Prims all the scatter in the scene may render, across every stroke and flood.\n\n"
+                    "- A stroke or a flood stops adding placements once the scene holds this many\n"
+                    "- The Toolkit keeps every placement in memory, instanced or not, so a scene past a few hundred "
+                    "thousand opens slowly and can run the machine out of memory\n"
+                    "- A placement on a mesh with several instances counts once per instance\n"
+                    "- OUTPUT shows how full the scene is; erasing makes room, and loading a preset leaves this "
+                    "limit as it is"
+                )
+                with ui.HStack(height=self._ROW_HEIGHT, spacing=self._SPACING_MD):
+                    ui.Label("Scene Limit", width=self._LABEL_WIDTH, tooltip=scene_tooltip)
+                    self.__build_int_field("scene_prim_limit", "scatter_scene_limit", 5000, scene_tooltip)
                 self._instance_warning_label = ui.Label(
                     "",
                     name="Warning",
@@ -1244,14 +1261,36 @@ class ScatterPane(_WorkspaceWidget):
         # Counted only while the pane shows it: the count walks every prototype of the capture.
         if self._instancing_label is None or not self.window_visible:
             return
-        cost = scene_scatter_cost(self._get_stage())
+        self._scene_cost = scene_scatter_cost(self._get_stage())
+        self.__show_scene_cost(self._controller.settings)
+
+    def __show_scene_cost(self, settings: ScatterBrushSettings):
+        """Write the scene totals last counted against the scene limit, without counting the stage again.
+
+        Split from the count so a change of the limit can restyle the readout at every step of a drag of its field,
+        which counting the stage each time would turn into a frame per step on a large capture.
+        """
+        cost = self._scene_cost
+        if self._instancing_label is None or cost is None:
+            return
         if not cost.placements:
             self._instancing_label.text = "Nothing painted yet"
+            self._instancing_label.style_type_name_override = _STATUS_STYLE
             return
         loose = cost.placements - cost.instanced
-        self._instancing_label.text = (
-            f"{cost.placements:,} placements on {cost.prototypes:,} meshes, rendering {cost.rendered_prims:,} prims: "
-            f"{cost.instanced:,} instanced, {loose:,} loose"
+        limit = settings.scene_prim_limit
+        text = (
+            f"{cost.placements:,} placements on {cost.prototypes:,} meshes, rendering {cost.rendered_prims:,} of the "
+            f"{limit:,} prims the scene may hold: {cost.instanced:,} instanced, {loose:,} loose"
+        )
+        status = scene_prim_status(cost.rendered_prims, limit)
+        if status == PrimBudgetStatus.ALERT:
+            text = f"{text}. The scene is at its limit: erase scatter, or raise Target > Scene Limit, to paint more"
+        elif status == PrimBudgetStatus.WARNING:
+            text = f"{text}. The scene is nearly at its limit"
+        self._instancing_label.text = text
+        self._instancing_label.style_type_name_override = (
+            _STATUS_ERROR_STYLE if status == PrimBudgetStatus.ALERT else _STATUS_STYLE
         )
 
     def __push_mode(self, mode: ScatterMode):
@@ -1265,6 +1304,8 @@ class ScatterPane(_WorkspaceWidget):
     def __refresh_derived(self, settings: ScatterBrushSettings, force_instance_warning: bool = False):
         # The per-axis stack lives inside the multiplier stack, so hiding that one hides it too.
         self.__refresh_live_edit_label()
+        # The limit may be what changed, which moves how full the scene reads without changing what it holds.
+        self.__show_scene_cost(settings)
         absolute_size = settings.scale_mode == ScaleMode.ABSOLUTE_SIZE
         self._size_stack.visible = absolute_size
         self._multiplier_scale_stack.visible = not absolute_size
@@ -1287,10 +1328,17 @@ class ScatterPane(_WorkspaceWidget):
         else:
             self._flood_estimate_label.text = f"Up to {self.__flood_prims(settings, 1):,} prims per instance"
 
-    @staticmethod
-    def __flood_prims(settings: ScatterBrushSettings, instances: int) -> int:
-        """Return the most prims one flood can render on meshes of ``instances`` instances, within the prim limit."""
-        return min(settings.flood_max_instances * max(instances, 1), stroke_prim_limit(settings.prim_budget))
+    def __flood_prims(self, settings: ScatterBrushSettings, instances: int) -> int:
+        """Return the most prims one flood can render on meshes of ``instances`` instances, within both limits.
+
+        The room the scene has left is taken from the totals the pane counted last, so the estimate costs nothing.
+        """
+        scene_prims = 0 if self._scene_cost is None else self._scene_cost.rendered_prims
+        return min(
+            settings.flood_max_instances * max(instances, 1),
+            stroke_prim_limit(settings.prim_budget),
+            scene_prim_room(scene_prims, settings.scene_prim_limit),
+        )
 
     def __flood_target_instances(self, settings: ScatterBrushSettings) -> int:
         """Return the most instances any mesh a flood started now would fill has, which multiplies what it renders.

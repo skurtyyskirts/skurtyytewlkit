@@ -46,6 +46,8 @@ from .settings import ScatterAssetEntry, ScatterMaterialOverride, ScatterTexture
 _LOG_PREFIX = "[lightspeed.trex.scatter.core]"
 
 _TEXTURES_SUBDIRECTORY = "SubUSDs/textures"
+# Asset paths whose ``.meta`` sidecar was already reported as unreadable, so reading one on every stroke warns once.
+_WARNED_SIDECARS: set[str] = set()
 
 NORMAL_TYPE_ENCODINGS = {
     TextureTypes.NORMAL_OTH: 0,
@@ -435,6 +437,15 @@ def _normalized(url: OmniUrl | str) -> str:
 def asset_source_hash(path: str) -> str:
     """Return the asset's ingestion base hash, used to notice that it has been re-ingested.
 
-    Empty when the asset has no ``.meta`` sidecar, which simply means the set is re-resolved every time.
+    Empty when the asset has no ``.meta`` sidecar or the sidecar cannot be read. Every stroke, every flood and the
+    palette itself ask for this hash, so a sidecar that cannot be read must not raise out of any of them.
     """
-    return str(read_metadata(path, BASE_HASH_KEY) or "")
+    try:
+        return str(read_metadata(path, BASE_HASH_KEY) or "")
+    except (OSError, ValueError, TypeError) as exc:
+        # A sidecar cut short while it was written fails to parse (ValueError), one that cannot be opened raises
+        # OSError, and one holding JSON that is not an object, such as ``null``, fails the key lookup (TypeError).
+        if path not in _WARNED_SIDECARS:
+            _WARNED_SIDECARS.add(path)
+            carb.log_warn(f"{_LOG_PREFIX} Cannot read the ingestion metadata of '{path}': {exc}")
+        return ""
