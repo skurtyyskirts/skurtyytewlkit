@@ -205,3 +205,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [1.0.0]
 ### Added
 - Created
+- Added a scatter brush E2E test that paints two strokes, waits for the brush to finish merging the first into its instancer, and undoes both back to the replacement layer it started from.

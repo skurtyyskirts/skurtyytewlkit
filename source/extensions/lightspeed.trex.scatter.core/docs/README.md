@@ -222,7 +222,10 @@ painted scatter into that form.
 
 Each patch, a `scatter_<slug>` container, gets a sibling `instanced_<slug>` `PointInstancer` marked `IsRemixScatter`,
 with one prototype per distinct asset and texture-override set under its `Prototypes` scope (`p_<signature hash>`, an
-`Xform` referencing the asset with an empty `xformOpOrder`). The instancer sits beside the container rather than inside
+`Xform` referencing the asset with an empty `xformOpOrder`). A patch takes as many instancers as its size needs: one
+counts as full at `INSTANCER_ENTRY_LIMIT` (4,096) entries, and the next merge starts `instanced_<slug>_1` beside it,
+each recording the container it belongs to. A selection that names one of them names every instancer of the patch.
+The instancer sits beside the container rather than inside
 it, so a container still holds nothing but loose placements and keeps its one-edit removal and restore. It authors the
 five arrays the runtime reads — `positions`, half-precision `orientations`, `scales`, `protoIndices` and `ids` — and,
 beside them, every value a placement recorded (`remixScatter:translates`, `rotations`, `origins`, `keys`,
@@ -235,8 +238,14 @@ any other choice would make the toolkit and the game disagree.
 prototypes it needs from its snapshot, and removes the loose prims; `uninstance` does the opposite. Entries are found
 by id, so an edit is undone correctly whatever else the instancer gained since, as long as later edits were undone
 first, which the undo stack guarantees. A PLACE `ScatterStrokeCommand` with `instance_others` merges every other loose
-placement of its layer when it is first done, as part of its own undo step: the stroke before it has just stopped being
-the preview. A flood merges itself as well. `ScatterInstanceCommand` (Instance All) and `ScatterSplitCommand` cover the
+placement of its layer as part of its own undo step: the stroke before it has just stopped being the preview. It does
+not do so all at once. `LooseMerge` decides what there is to merge when the stroke commits and merges it a `step` at a
+time, each step leaving the layer whole: the command merges a first slice at mouse-up (32 placements or 8 ms), and
+the controller merges another at every update for as long as that stroke is the preview, which is to say while
+nothing else has been done, and never while a stroke, a live edit or a gizmo drag is in progress. Whatever it does not
+get to stays loose for the next stroke to take up. Undoing the stroke stops the merge and gives back whatever it had
+merged, among the placements that were still loose, in the order they had. A flood merges itself as well, in one edit.
+`ScatterInstanceCommand` (Instance All) and `ScatterSplitCommand` cover the
 rest, and an erase stroke removes entries through `InstancedEraser`, whose edits the erase command undoes and repeats.
 A placement carrying anything an entry could not hold, such as a visibility or a texture set on it by hand, is left
 loose; so is anything authored by another layer, and a new instancer never takes a name another layer already uses,
@@ -324,11 +333,23 @@ with the size of the capture or the strength of the settings:
   (`resume_instancer_preview`): reading and comparing a large instancer again at every update would cost more than
   the budget and stop the sync moving. A stage opened with 30,000 instanced placements fills in over about six
   seconds, some 300 a frame at 16 frames a second, and 100,000 over about half a minute at 11, where one frame used
-  to hold the application still for nine seconds at 30,000. Smaller syncs are authored in one go: painting a stroke
-  merges the one before it, and spread over updates that whole patch would vanish and grow back at every stroke. A
+  to hold the application still for nine seconds at 30,000. Smaller syncs are authored in one go, so a patch that
+  was just merged does not vanish and grow back, and a merge spread over updates syncs its instancer in the same
+  update as each slice (`flush_instancer_previews`), so the placements it swaps are never missing for a frame. A
   resync of the capture, as from a layer muted or added, re-checks each stand-in against what it already shows
   instead of rebuilding all of them, and an instancer whose stand-in fails is logged and skipped without stopping
   the others.
+- **Merging behind the brush.** Merging a stroke costs about 0.35 ms a placement, a third of it reading each
+  placement back to check that an instancer entry can hold all it carries, and none of it can be done once for
+  many: 0.65 s for a stroke of 2,000 and 7.5 s for one of 20,000, which used to be spent at the mouse-up of the
+  stroke after it. Now it is spread: a slice of about 20 placements at each update costs 15 ms (13 ms behind a
+  stroke of 500, 21 ms behind one of 5,000), so 2,000 placements are merged over 1.5 s and 5,000 over 6 s in which
+  the application keeps answering. Two things keep a slice that cheap. The instancers are bounded (`INSTANCER_ENTRY_LIMIT`), because an
+  instancer's entries are a dozen arrays and an array is authored whole: into a patch of 50,000 entries a slice of
+  18 placements cost 68 ms, and costs 15 into instancers of 4,096. And a container is merged in slices only up to
+  `SMOOTH_MERGE_CHILD_LIMIT` (12,000) children, because taking some of a prim's children away costs the number it
+  holds, in the layer and again on the stage: 5 ms a slice at 4,000 children, 13 ms at 12,000 and 110 ms at 40,000.
+  Past that a stroke is merged in one edit at mouse-up, as before. All measured without a renderer attached.
 - **Padding across instances.** Padding is measured between the surface points placements were painted on, not
   between where they stand, so a vertical offset cannot be used to stack placements on one spot. A placement authored
   under a prototype stands on every instance of it, so a stroke that crosses from one instance to another of the same
@@ -342,7 +363,8 @@ with the size of the capture or the strength of the settings:
   children for a name, which was the same linear search once per placement authored.
 - **Erasing instanced scatter.** An instancer is rewritten whole however few entries leave it. `InstancedEraser`
   queues what each stamp erases and writes every instancer once per frame of the stroke (`flush`), rather than once
-  per stamp.
+  per stamp, and an instancer the brush filled a slice at a time holds no more than `INSTANCER_ENTRY_LIMIT` entries
+  to rewrite.
 - **Mesh cache.** `MeshSurfaceCache` keeps the world bounds of every mesh it has built after the geometry itself is
   evicted, and answers a ray that misses them without the triangles. Painting on a selection casts one ray at every
   selected mesh on every hover, and with more meshes selected than the cache holds that rebuilt each of them every
@@ -470,11 +492,13 @@ holds no state of its own:
 - `resolve_asset_texture_set`, `build_materials_payload` — texture-set resolution and the authoring payload
 - `merge_loose_placements`, `split_instancers`, `InstancingEdit`, `InstanceBlock`, `read_block` — moving placements
   into and out of a patch's `PointInstancer` as reversible edits, and the columnar entries they move
+- `LooseMerge`, `ScatterStrokeCommand.continue_merge`, `ScatterBrushController.merging_in_background`,
+  `subscribe_merge_finished` — the merge a stroke begins and the controller finishes over the updates after it
 - `InstancedEraser`, `InstancedPool`, `instanced_pool`, `instanced_points` — erase and padding over instanced entries
 - `ScatterInstanceCommand`, `ScatterSplitCommand`, `ScatterBrushController.instance_all`,
   `ScatterBrushController.split_selection`, `instancers_of_selection` — Instance All and Split Selection
-- `InstancerViewportPreview`, `sync_instancer_preview`, `subscribe_instancer_changes` — the toolkit viewport's
-  session-layer stand-in of instanced scatter
+- `InstancerViewportPreview`, `sync_instancer_preview`, `flush_instancer_previews`, `subscribe_instancer_changes` —
+  the toolkit viewport's session-layer stand-in of instanced scatter
 - `ScatterGroupsCore`, `group_settings`, `flood_targets`, `brush_spec_paths`, `ScatterRemoveBrushCommand`,
   `ScatterSetGroupRecordCommand` — scatter groups for the REST API; `ScatterGroup*Model`, `ScatterSurface*Model`
   and `ScatterAmount` are the request and response models its routes use
@@ -510,11 +534,15 @@ holds no state of its own:
 - The scene limit counts rendered prims, which is what the Toolkit pays in memory, not how heavy each asset is: an
   asset of fifty prims costs several times what one of eight does at the same count. A scene of large assets should be
   given a lower limit by hand
-- Painting the next stroke still merges the one before it, which holds the application for about 0.6 s per thousand
-  placements of that earlier stroke, measured without a renderer attached; most of it is reading each placement back
-  from its layer before it can become an instancer entry. A stroke of a few hundred placements does not show it; a
-  stroke of several thousand does, at the mouse-up of the stroke after it. Removing the merge from that moment
-  altogether would mean merging when the brush is switched off or the project is saved instead
+- A stroke is merged over the updates after the stroke that follows it, at about 15 ms an update without a renderer
+  attached, and only while that later stroke is the last thing done and nothing is being dragged. Painting again,
+  selecting or editing something else stops it, and what it had not merged stays loose until the next stroke takes
+  it up, or Instance All merges everything at once; a project saved in between holds those placements as prims
+- A container holding more than `SMOOTH_MERGE_CHILD_LIMIT` (12,000) placements is still merged in one edit at the
+  mouse-up of the next stroke, about 0.35 s per thousand placements merged, because slices of a container that size
+  would each be a pause of their own. That takes two strokes of six thousand placements one after the other
+- Undoing a stroke gives the stroke before it back as prims in one edit, about 0.15 s per thousand placements of it,
+  and Instance All and a flood merge in one edit too
 - A stroke slows down as it grows: each stamp is one edit the stage takes in, and taking it in costs more the more
   placements the container already holds (1.4 ms a stamp at the start of a stroke of 3,500 placements, 2 ms at its
   end, without a renderer attached). The stroke stays responsive, because it is paced, but the brush trails the

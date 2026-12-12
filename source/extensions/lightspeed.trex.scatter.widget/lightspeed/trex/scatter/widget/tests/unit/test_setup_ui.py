@@ -580,6 +580,16 @@ class TestScatterPane(omni.kit.test.AsyncTestCase):
             "250 loose",
         )
 
+    async def test_instancing_summary_is_counted_again_once_the_merging_after_a_stroke_has_finished(self):
+        # Arrange - the stroke before the last one was loose when the last one committed, and is instanced now
+        summary = SimpleNamespace(placements=1450, prototypes=8, instanced=1450, rendered_prims=4350)
+        with mock.patch.object(_setup_ui_module, "scene_scatter_cost", return_value=summary):
+            # Act
+            self.controller.notify_merge_finished()
+
+        # Assert
+        self.assertIn("1,450 instanced, 0 loose", self.pane._instancing_label.text)
+
     async def test_instancing_summary_of_a_scene_at_its_limit_says_how_to_paint_more_in_the_error_style(self):
         # Arrange
         self.controller.update_settings(scene_prim_limit=4000)

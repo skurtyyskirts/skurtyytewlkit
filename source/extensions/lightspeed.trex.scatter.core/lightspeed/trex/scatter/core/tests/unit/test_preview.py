@@ -36,6 +36,7 @@ from lightspeed.trex.scatter.core.placement import PlacementRecord, author_place
 from lightspeed.trex.scatter.core.preview import (
     InstancerViewportPreview,
     clear_instancer_preview,
+    flush_instancer_previews,
     preview_path_for,
     sync_instancer_preview,
 )
@@ -480,6 +481,64 @@ class TestInstancerViewportPreview(omni.kit.test.AsyncTestCase):
         self.assertIsNone(cache._subscription)
         cache.destroy()
         await self._context.new_stage_async()
+
+    async def test_sync_now_shows_a_merge_at_once_instead_of_at_the_next_update(self):
+        # Arrange
+        layer = self._stage.GetRootLayer()
+        author_placements(layer, _records(self._asset, 4))
+        merge_loose_placements(layer, self._stage)
+
+        # Act
+        self._preview.sync_now([_INSTANCER_PATH])
+
+        # Assert
+        container = self._stage.GetSessionLayer().GetPrimAtPath(preview_path_for(_INSTANCER_PATH))
+        self.assertIsNotNone(container)
+        self.assertEqual(len(container.nameChildren), 4)
+        self.assertIn(Sdf.Path(_INSTANCER_PATH), self._preview.shown_instancers)
+
+    async def test_sync_now_of_an_instancer_that_is_not_due_leaves_its_stand_in_alone(self):
+        # Arrange - a marker written over a blade survives only if the blade is not authored again
+        layer = self._stage.GetRootLayer()
+        author_placements(layer, _records(self._asset, 3))
+        merge_loose_placements(layer, self._stage)
+        await self._updates()
+        blade = self._stage.GetSessionLayer().GetPrimAtPath(
+            preview_path_for(_INSTANCER_PATH).AppendChild("e_000000000001")
+        )
+        Sdf.AttributeSpec(blade, "marker", Sdf.ValueTypeNames.Bool).default = True
+
+        # Act
+        self._preview.sync_now([_INSTANCER_PATH])
+
+        # Assert
+        self.assertIn("marker", blade.attributes)
+
+    async def test_flush_instancer_previews_with_instancers_shows_them_at_once(self):
+        # Arrange
+        layer = self._stage.GetRootLayer()
+        author_placements(layer, _records(self._asset, 2))
+        merge_loose_placements(layer, self._stage)
+
+        # Act
+        flush_instancer_previews([Sdf.Path(_INSTANCER_PATH)])
+
+        # Assert
+        container = self._stage.GetSessionLayer().GetPrimAtPath(preview_path_for(_INSTANCER_PATH))
+        self.assertEqual(len(container.nameChildren), 2)
+
+    async def test_flush_instancer_previews_without_instancers_shows_everything_that_is_due(self):
+        # Arrange
+        layer = self._stage.GetRootLayer()
+        author_placements(layer, _records(self._asset, 2))
+        merge_loose_placements(layer, self._stage)
+
+        # Act
+        flush_instancer_previews()
+
+        # Assert
+        container = self._stage.GetSessionLayer().GetPrimAtPath(preview_path_for(_INSTANCER_PATH))
+        self.assertEqual(len(container.nameChildren), 2)
 
     async def test_destroy_takes_the_stand_in_back_out_of_the_session_layer(self):
         # Arrange

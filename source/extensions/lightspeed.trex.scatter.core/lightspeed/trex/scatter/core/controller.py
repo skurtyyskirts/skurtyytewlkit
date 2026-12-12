@@ -28,7 +28,9 @@ __all__ = [
     "get_scatter_brush_controller",
 ]
 
+import asyncio
 import secrets
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -36,10 +38,12 @@ from typing import TYPE_CHECKING
 
 import carb
 import carb.settings
+import omni.kit.app
 import omni.kit.commands
 import omni.kit.undo
 import omni.usd
 from omni.flux.utils.common import Event, EventSubscription
+from omni.flux.utils.common.interactive_usd_notices import get_interactive_usd_notice_service
 from omni.flux.utils.common.omni_url import OmniUrl
 from pxr import Sdf, Usd
 from pydantic import ValidationError
@@ -54,11 +58,12 @@ from .assets import (
     read_authored_asset_up_axis,
 )
 from .commands import ScatterStrokeCommand, ScatterStrokeKind
-from .instancing import instanced_points, instancers_of_selection
+from .instancing import MERGE_TIME_BUDGET, instanced_points, instancers_of_selection
 from .materials import asset_source_hash, build_materials_payload, resolve_asset_texture_set
 from .picking import create_surface_picker
 from .placement import existing_placement_points, flood_sample_count, generate_flood, scene_scatter_cost
 from .presets import PresetStore, get_default_presets_directory
+from .preview import flush_instancer_previews
 from .geometry import MeshSurfaceCache
 from .reapply import ReapplyDriver, ReapplyScope, scope_of_placements
 from .sampling import PaddingIndex, stage_meters_per_unit, stage_up_axis, stamp_rng
@@ -94,6 +99,8 @@ _FLOOD_OVERSAMPLE = 4
 _FOREIGN_ASSETS_NOTE = "*assets of another project*"
 # Assets of another project a status names before it counts the rest, so the line stays readable.
 _FOREIGN_ASSETS_NAMED = 3
+# Clock the background merge is timed with; tests replace it to decide when a slice runs out of time.
+_clock = time.perf_counter
 
 
 class ScatterMode(Enum):
@@ -216,6 +223,8 @@ class ScatterBrushController:
         # The stroke the brush painted last, which live edits change without undo steps of their own until anything
         # else happens, so that one undo takes the stroke away with everything done to it and keeps the settings.
         self._preview: _StrokePreview | None = None
+        # Merges, an update at a time, what the previewed stroke left loose of the strokes before it.
+        self._merge_task: asyncio.Future | None = None
 
         self.__on_mode_changed = Event(copy=True)
         self.__on_settings_changed = Event(copy=True)
@@ -225,6 +234,7 @@ class ScatterBrushController:
         self.__on_selection_turn_changed = Event(copy=True)
         self.__on_preview_changed = Event(copy=True)
         self.__on_history_stepped = Event(copy=True)
+        self.__on_merge_finished = Event(copy=True)
         omni.kit.undo.subscribe_on_change(self._on_undo_stack_changed)
         # The undo stack reports a command the same way whether it was done, undone or redone, so the two commands
         # that step through the history are listened to directly.
@@ -800,6 +810,9 @@ class ScatterBrushController:
         _, command = omni.kit.commands.execute(
             "ScatterInstanceCommand", context_name=usd_context_name, layer_identifier=layer.identifier
         )
+        # Shown now and whole: paced over the updates that follow, as a project opening is, the scatter just merged
+        # would vanish from the viewport and grow back.
+        flush_instancer_previews()
         count = command if isinstance(command, int) else 0
         if count:
             self.post_status(f"Instanced {count} placement{'s' if count != 1 else ''}")
@@ -918,8 +931,17 @@ class ScatterBrushController:
             scope=scope_of_placements(command.created_paths),
             command=command,
         )
+        # What the stroke merged as it was committed is shown now, not at the next update: for that one frame the
+        # placements that became entries would be neither prims nor stand-in, and the patch would blink.
+        flush_instancer_previews(command.merged_instancers)
+        self._merge_behind_preview()
         self.__on_preview_changed()
         return True
+
+    @property
+    def merging_in_background(self) -> bool:
+        """Whether strokes painted before the previewed one are still being merged, a slice at each update."""
+        return self._merge_task is not None and not self._merge_task.done()
 
     def end_preview(self) -> None:
         """Stop previewing the last stroke; later edits of it are undo steps of their own."""
@@ -971,6 +993,18 @@ class ScatterBrushController:
         """Subscribe to an undo or a redo having run, which can add or remove scatter without a stroke committing."""
         return EventSubscription(self.__on_history_stepped, fn)
 
+    def subscribe_merge_finished(self, fn: Callable[[], None]) -> EventSubscription:
+        """Subscribe to the merging that follows a stroke having stopped, with what is painted now as it will stay.
+
+        A stroke merges the strokes before it over the updates after it is committed, so what is loose and what is
+        instanced goes on changing after ``subscribe_stroke_committed`` has reported the stroke.
+        """
+        return EventSubscription(self.__on_merge_finished, fn)
+
+    def notify_merge_finished(self) -> None:
+        """Tell subscribers that the merging which followed a stroke has stopped, finished or not."""
+        self.__on_merge_finished()
+
     def subscribe_settings_changed(self, fn: Callable[[ScatterBrushSettings], None]) -> EventSubscription:
         """Subscribe to settings replacements; the subscription ends when the returned object is released."""
         return EventSubscription(self.__on_settings_changed, fn)
@@ -1009,11 +1043,15 @@ class ScatterBrushController:
         self.__on_selection_turn_changed = Event(copy=True)
         self.__on_preview_changed = Event(copy=True)
         self.__on_history_stepped = Event(copy=True)
+        self.__on_merge_finished = Event(copy=True)
         omni.kit.undo.unsubscribe_on_change(self._on_undo_stack_changed)
         for callback_id in self._history_callbacks:
             omni.kit.commands.unregister_callback(callback_id)
         self._history_callbacks = []
         self._preview = None
+        if self._merge_task is not None and not self._merge_task.done():
+            self._merge_task.cancel()
+        self._merge_task = None
         self._picker_factory = None
 
     def _current_preview(self) -> _StrokePreview | None:
@@ -1025,6 +1063,54 @@ class ScatterBrushController:
         if not stack or stack[-1].command is not preview.command:
             return None
         return preview
+
+    def _merge_behind_preview(self) -> None:
+        """Start merging, an update at a time, what the previewed stroke left loose of the strokes before it.
+
+        A stroke merges only a little of the strokes before it as it is committed, so that mouse-up is not held for
+        the seconds a stroke of thousands takes. The rest is merged here, a slice at each update, for as long as
+        that stroke is the preview, which is to say while nothing else has been done: an edit made after the stroke
+        may rely on those placements still being prims.
+        """
+        preview = self._preview
+        if preview is None or not preview.command.merge_pending:
+            return
+        if self._merge_task is not None and not self._merge_task.done():
+            # The task follows whichever stroke is the preview, so it carries on with this one.
+            return
+        try:
+            self._merge_task = asyncio.ensure_future(self._merge_while_previewed())
+        except RuntimeError:
+            # No event loop to wait on, as in a bare script: those placements stay loose for the next merge to take.
+            self._merge_task = None
+
+    async def _merge_while_previewed(self) -> None:
+        """Merge a slice of the previewed stroke's leftover at every update, until none is left or the preview ends.
+
+        Nothing is merged while a stroke, a live edit or a gizmo drag is in progress: each of them reads the scatter
+        on the stage when it starts and would be working from what a slice has since changed. A slice's stand-in
+        entries are authored in the same update, so its placements never go missing for a frame.
+        """
+        app = omni.kit.app.get_app()
+        interactions = get_interactive_usd_notice_service()
+        try:
+            while True:
+                await app.next_update_async()
+                preview = self._current_preview()
+                if preview is None or not preview.command.merge_pending:
+                    return
+                if interactions.is_any_interaction_active():
+                    continue
+                flush_instancer_previews(preview.command.continue_merge(_clock() + MERGE_TIME_BUDGET))
+        except Exception as exc:  # noqa: BLE001 - runs on the update loop, which a merge must never break.
+            carb.log_error(f"{_LOG_PREFIX} Merging painted scatter in the background failed: {exc}")
+        finally:
+            # No longer running by the time anyone is told, so a subscriber reading the controller sees it stopped.
+            self._merge_task = None
+            try:
+                self.notify_merge_finished()
+            except Exception as exc:  # noqa: BLE001 - a subscriber's fault must not surface on the update loop.
+                carb.log_error(f"{_LOG_PREFIX} Reporting the end of a background scatter merge failed: {exc}")
 
     def _on_undo_stack_changed(self, _command_names) -> None:
         """End the preview once anything else, an undo included, has put a different command on top of the stack.

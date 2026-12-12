@@ -21,6 +21,7 @@ __all__ = [
     "InstancerViewportPreview",
     "PreviewState",
     "clear_instancer_preview",
+    "flush_instancer_previews",
     "preview_path_for",
     "resume_instancer_preview",
     "sync_instancer_preview",
@@ -28,6 +29,8 @@ __all__ = [
 
 import asyncio
 import time
+import weakref
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 import carb
@@ -322,6 +325,7 @@ class InstancerViewportPreview:
         self._fresh_all = False
         self._syncing = False
         self._flush_task: asyncio.Future | None = None
+        _LIVE_PREVIEWS.add(self)
         self._unsubscribe = subscribe_instancer_changes(self._on_instancer_changed)
         context = omni.usd.get_context(usd_context_name)
         self._stage_event_sub = (
@@ -347,6 +351,32 @@ class InstancerViewportPreview:
     def flush(self) -> None:
         """Sync every stand-in that is due now instead of over the next updates, however long that takes."""
         self._sync_due(None)
+
+    def sync_now(self, instancer_paths: Iterable[Sdf.Path | str]) -> None:
+        """Sync the stand-ins of the given instancers now, whole, where they are due; the others keep their turn.
+
+        A merge spread over updates swaps a few placements for instancer entries at each of them. Left to the next
+        update, the stand-in would show those entries a frame after their prims went, and the patch would flicker
+        for as long as it took to merge.
+
+        Args:
+            instancer_paths: Instancers to bring up to date.
+        """
+        stage = self._stage
+        if stage is None:
+            return
+        due = {Sdf.Path(str(path)) for path in instancer_paths} & (self._dirty | self._pending)
+        if not due:
+            return
+        self._dirty -= due
+        layer = stage.GetSessionLayer()
+        self._syncing = True
+        try:
+            with Sdf.ChangeBlock():
+                for path in sorted(due, key=str):
+                    self._sync_one(stage, layer, path, None, False)
+        finally:
+            self._syncing = False
 
     def _sync_due(self, deadline: float | None) -> bool:
         """Sync the stand-ins that are due, until they are all done or the clock has passed ``deadline``.
@@ -392,35 +422,50 @@ class InstancerViewportPreview:
         try:
             with Sdf.ChangeBlock():
                 for path in sorted(self._pending, key=str):
-                    shown = None if path in self._fresh else self._shown.get(path)
-                    try:
-                        if path in resumable and shown is not None and shown.resume is not None:
-                            state = resume_instancer_preview(layer, path, shown, deadline)
-                        else:
-                            state = sync_instancer_preview(stage, layer, path, shown, deadline)
-                    except Exception as exc:  # noqa: BLE001 - one stand-in must not take the others, or the loop, down.
-                        carb.log_error(f"{_LOG_PREFIX} Updating the viewport stand-in of {path} failed: {exc}")
-                        # Forgotten rather than retried: whatever failed would fail again at every update. The next
-                        # change of the instancer rebuilds its stand-in from nothing.
-                        self._shown.pop(path, None)
-                        self._pending.discard(path)
-                        self._fresh.discard(path)
-                        continue
-                    self._fresh.discard(path)
-                    if state is None:
-                        self._shown.pop(path, None)
-                    else:
-                        self._shown[path] = state
-                    if state is None or state.complete:
-                        self._pending.discard(path)
+                    self._sync_one(stage, layer, path, deadline, path in resumable)
                     if deadline is not None and _clock() >= deadline:
                         break
         finally:
             self._syncing = False
         return not self._pending
 
+    def _sync_one(
+        self, stage: Usd.Stage, layer: Sdf.Layer, path: Sdf.Path, deadline: float | None, resume: bool
+    ) -> None:
+        """Sync one instancer's stand-in and record what it shows now.
+
+        Args:
+            stage: Stage the instancer is composed on.
+            layer: Session layer holding the stand-in.
+            path: Instancer to sync.
+            deadline: Value of the module clock to stop at, or None to finish the stand-in.
+            resume: Whether what an unfinished sync read of the instancer still holds, so it can carry on from it.
+        """
+        shown = None if path in self._fresh else self._shown.get(path)
+        try:
+            if resume and shown is not None and shown.resume is not None:
+                state = resume_instancer_preview(layer, path, shown, deadline)
+            else:
+                state = sync_instancer_preview(stage, layer, path, shown, deadline)
+        except Exception as exc:  # noqa: BLE001 - one stand-in must not take the others, or the loop, down.
+            carb.log_error(f"{_LOG_PREFIX} Updating the viewport stand-in of {path} failed: {exc}")
+            # Forgotten rather than retried: whatever failed would fail again at every update. The next change of
+            # the instancer rebuilds its stand-in from nothing.
+            self._shown.pop(path, None)
+            self._pending.discard(path)
+            self._fresh.discard(path)
+            return
+        self._fresh.discard(path)
+        if state is None:
+            self._shown.pop(path, None)
+        else:
+            self._shown[path] = state
+        if state is None or state.complete:
+            self._pending.discard(path)
+
     def destroy(self) -> None:
         """Stop following the stage and take every stand-in back out of the session layer."""
+        _LIVE_PREVIEWS.discard(self)
         self._unsubscribe()
         self._stage_event_sub = None
         if self._flush_task is not None and not self._flush_task.done():
@@ -518,6 +563,24 @@ class InstancerViewportPreview:
                 self._pending.clear()
                 self._fresh.clear()
                 return
+
+
+# Every preview that has not been destroyed, so the brush can bring the stand-ins up to date without owning one.
+_LIVE_PREVIEWS: weakref.WeakSet[InstancerViewportPreview] = weakref.WeakSet()
+
+
+def flush_instancer_previews(instancer_paths: Iterable[Sdf.Path | str] | None = None) -> None:
+    """Bring the viewport stand-ins up to date now instead of at the next update.
+
+    Args:
+        instancer_paths: Instancers whose stand-ins to sync, whole; None syncs every stand-in that is due, however
+            long that takes.
+    """
+    for preview in list(_LIVE_PREVIEWS):
+        if instancer_paths is None:
+            preview.flush()
+        else:
+            preview.sync_now(instancer_paths)
 
 
 def _read_entries(prim: Usd.Prim) -> PreviewState:

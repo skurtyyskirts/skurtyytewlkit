@@ -29,6 +29,7 @@ __all__ = [
     "clear_recorded_origins",
 ]
 
+import time
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from typing import Any
@@ -39,7 +40,14 @@ import omni.usd
 from pxr import Sdf, Usd
 
 from .constants import SCATTER_GROUPS_LAYER_DATA_KEY, SCATTER_ORIGIN_ATTR
-from .instancing import InstancingEdit, brush_spec_paths, merge_loose_placements, split_instancers
+from .instancing import (
+    SMOOTH_MERGE_CHILD_LIMIT,
+    InstancingEdit,
+    LooseMerge,
+    brush_spec_paths,
+    merge_loose_placements,
+    split_instancers,
+)
 from .placement import (
     PlacementRecord,
     PlacementTransform,
@@ -52,6 +60,11 @@ from .placement import (
 )
 
 _LOG_PREFIX = "[lightspeed.trex.scatter.core]"
+# What a stroke merges of the strokes before it as it is committed, at mouse-up: enough that a small stroke is merged
+# there and then, and little enough that the artist does not feel it. The rest is merged over the updates after it.
+_COMMIT_MERGE_BUDGET = 0.008
+_COMMIT_MERGE_AT_LEAST = 32
+_clock = time.perf_counter
 
 
 class ScatterStrokeKind(StrEnum):
@@ -73,9 +86,14 @@ class ScatterStrokeCommand(omni.kit.commands.Command):
     edit itself.
 
     A PLACE stroke with ``instance_others`` also merges every other loose placement of its layer into the instancer of
-    its patch when it is first done: the stroke before it has stopped being the preview, so nothing edits it as prims
-    any more. The merge belongs to this stroke's undo step, so undoing the stroke gives that earlier stroke back as
-    prims as well. An ERASE stroke undoes and repeats the instancer entries it erased the same way.
+    its patch: the stroke before it has stopped being the preview, so nothing edits it as prims any more. The merge
+    belongs to this stroke's undo step, so undoing the stroke gives that earlier stroke back as prims as well. An
+    ERASE stroke undoes and repeats the instancer entries it erased the same way.
+
+    Merging thousands of placements takes seconds, which a stroke must not hold the mouse-up for. The first ``do()``
+    merges a little and leaves the rest to :meth:`continue_merge`, which whoever owns the update loop calls while the
+    stroke is still the last thing done; whatever it never gets to stays loose, for the next stroke to merge. Only a
+    container too full to be merged a slice at a time is merged whole, there and then.
     """
 
     def __init__(
@@ -119,8 +137,10 @@ class ScatterStrokeCommand(omni.kit.commands.Command):
         # PLACE only: the stroke as it stood when it was last undone, which a redo restores.
         self._undone_layer: Sdf.Layer | None = None
         self._instance_others = instance_others
-        # PLACE only: the merges the first do() made, which undo reverts and redo repeats as they were.
+        # PLACE only: the merges made so far, which undo reverts and redo repeats as they were.
         self._instancing: list[InstancingEdit] | None = None
+        # PLACE only: the merge the first do() began, while some of it is left for continue_merge.
+        self._merge: LooseMerge | None = None
         self._erased_entries = list(erased_entries or [])
 
     @property
@@ -140,8 +160,44 @@ class ScatterStrokeCommand(omni.kit.commands.Command):
 
     @property
     def instanced_count(self) -> int:
-        """PLACE only: how many earlier placements the stroke merged into instancers."""
+        """PLACE only: how many earlier placements the stroke has merged into instancers so far."""
         return sum(len(edit.block) for edit in self._instancing or ())
+
+    @property
+    def merge_pending(self) -> bool:
+        """PLACE only: whether earlier placements are still waiting for :meth:`continue_merge`."""
+        return self._merge is not None and not self._merge.done
+
+    @property
+    def merged_instancers(self) -> set[Sdf.Path]:
+        """PLACE only: the instancers the stroke has merged earlier placements into so far."""
+        return {edit.instancer_path for edit in self._instancing or ()}
+
+    def continue_merge(self, deadline: float | None = None) -> set[Sdf.Path]:
+        """Merge more of the earlier placements the first ``do()`` left loose.
+
+        What is merged joins the stroke's undo step, exactly as if the first ``do()`` had merged it. Call it only
+        while the stroke is the last thing done: an edit made after the stroke may rely on those placements still
+        being prims.
+
+        Args:
+            deadline: Value of ``time.perf_counter`` to stop at, or None to merge everything that is left.
+
+        Returns:
+            The instancers that gained entries; empty when nothing was left or the layer is gone.
+        """
+        merge = self._merge
+        if merge is None:
+            return set()
+        # Found, never opened: a merge left over from a stage that has closed must not bring its layer back.
+        layer = Sdf.Layer.Find(self._layer_identifier)
+        if layer is None:
+            self._merge = None
+            return set()
+        merge.step(layer, _context_stage(self._context_name), deadline, at_least=1)
+        if merge.done:
+            self._merge = None
+        return merge.changed_instancers
 
     def do(self) -> list[str]:
         """Apply the stroke unless it was already applied live; returns the affected prim paths."""
@@ -175,6 +231,8 @@ class ScatterStrokeCommand(omni.kit.commands.Command):
         if layer is None:
             return
         if self._kind == ScatterStrokeKind.PLACE:
+            # What was not merged yet stays loose for good: a redo repeats the merge exactly as far as it had got.
+            self._merge = None
             self._undone_layer = snapshot_prims(layer, self._created_paths)
             remove_placements(layer, self._created_paths)
             for edit in reversed(self._instancing or ()):
@@ -189,16 +247,23 @@ class ScatterStrokeCommand(omni.kit.commands.Command):
         restore_prims(layer, self._snapshot_layer, self._prim_paths)
 
     def _instance(self, layer: Sdf.Layer | None) -> None:
-        """Merge the other loose placements of the layer the first time, and repeat exactly that merge on redo."""
+        """Begin merging the other loose placements of the layer the first time, and repeat that merge on redo."""
         if not self._instance_others or layer is None:
             return
-        if self._instancing is None:
-            self._instancing = merge_loose_placements(
-                layer, _context_stage(self._context_name), exclude=self._created_paths
-            )
+        if self._instancing is not None:
+            for edit in self._instancing:
+                edit.instance(layer)
             return
-        for edit in self._instancing:
-            edit.instance(layer)
+        merge = LooseMerge(layer, exclude=self._created_paths)
+        # The merge's own list, which grows as continue_merge goes on, so undo always reverts all of it.
+        self._instancing = merge.edits
+        stage = _context_stage(self._context_name)
+        if merge.largest_container > SMOOTH_MERGE_CHILD_LIMIT:
+            # Too full for slices: each would cost the size of the container. One pause now is the lesser evil.
+            merge.step(layer, stage)
+        else:
+            merge.step(layer, stage, _clock() + _COMMIT_MERGE_BUDGET, _COMMIT_MERGE_AT_LEAST)
+        self._merge = None if merge.done else merge
 
 
 class ScatterFloodCommand(omni.kit.commands.Command):

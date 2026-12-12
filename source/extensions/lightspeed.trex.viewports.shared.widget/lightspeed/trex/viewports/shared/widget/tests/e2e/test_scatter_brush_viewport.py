@@ -35,9 +35,10 @@ from lightspeed.trex.scatter.core import (
     ScatterBrushSettings,
     ScatterMode,
     get_scatter_brush_controller,
+    instanced_entry_count,
 )
 from lightspeed.trex.scatter.core import stroke as stroke_module
-from lightspeed.trex.scatter.core.constants import IS_REMIX_SCATTER_ATTR
+from lightspeed.trex.scatter.core.constants import CONTAINER_PREFIX, IS_REMIX_SCATTER_ATTR
 from lightspeed.trex.viewports.manipulators import global_selection as _global_selection
 from lightspeed.trex.viewports.shared.widget import create_instance as _create_viewport_instance
 from omni.flux.utils.widget.resources import get_test_data as _get_test_data
@@ -236,6 +237,36 @@ class TestScatterBrushViewportE2E(OmniUiTest):
         omni.kit.undo.redo()
         await ui_test.human_delay()
         self.assertEqual(painted_count, len(self.__scatter_placements(_FLOOR_PROTOTYPE)))
+
+    async def test_second_stroke_merges_the_first_into_its_instancer_and_two_undos_remove_both(self):
+        self._controller.set_mode(ScatterMode.PAINT)
+        await ui_test.human_delay()
+        before = self._edit_layer.ExportToString()
+        stroke = [self.__screen_point(point) for point in _FLOOR_STROKE]
+
+        # The first stroke stays loose prims: it is the stroke the artist may still tune.
+        await self.__drag(stroke)
+        first_count = self.__loose_placement_count()
+        self.assertGreaterEqual(first_count, 1)
+        self.assertEqual(0, instanced_entry_count(self._stage, _FLOOR_PROTOTYPE))
+
+        # A second stroke over the same deck takes over as that stroke. The first is merged into the patch's
+        # instancer, a little at mouse-up and the rest over the updates that follow, and is no longer prims.
+        await self.__drag(stroke)
+        await self.__wait_for_background_merge()
+        self.assertEqual(first_count, instanced_entry_count(self._stage, _FLOOR_PROTOTYPE))
+        self.assertGreaterEqual(self.__loose_placement_count(), 1)
+
+        # Undoing the second stroke takes its clumps away and gives the first stroke back as prims.
+        omni.kit.undo.undo()
+        await ui_test.human_delay()
+        self.assertEqual(0, instanced_entry_count(self._stage, _FLOOR_PROTOTYPE))
+        self.assertEqual(first_count, self.__loose_placement_count())
+
+        # Undoing the first stroke leaves the replacement layer exactly as it was before either was painted.
+        omni.kit.undo.undo()
+        await ui_test.human_delay()
+        self.assertEqual(before, self._edit_layer.ExportToString())
 
     async def test_shift_drag_erases_previous_placements(self):
         self._controller.set_mode(ScatterMode.PAINT)
@@ -485,6 +516,26 @@ class TestScatterBrushViewportE2E(OmniUiTest):
                     )
         finally:
             cache.destroy()
+
+    async def __wait_for_background_merge(self, timeout: int = 600):
+        # The brush says when it has finished merging the strokes before the last one; wait for that, as the
+        # Scatter window would, rather than for a number of frames.
+        for _ in range(timeout):
+            if not self._controller.merging_in_background:
+                return
+            await ui_test.human_delay()
+        self.fail("The brush never finished merging the first stroke")
+
+    def __loose_placement_count(self) -> int:
+        # Loose clumps are the prims the replacement layer authors in the scatter containers of the floor.
+        prototype = self._edit_layer.GetPrimAtPath(_FLOOR_PROTOTYPE)
+        if prototype is None:
+            return 0
+        return sum(
+            len(child.nameChildren)
+            for child in prototype.nameChildren.values()
+            if child.name.startswith(CONTAINER_PREFIX)
+        )
 
     def __scatter_placements(self, prototype_path: str | None = None) -> list[Usd.Prim]:
         # Scattered clumps are the referenced children of the marked containers directly under a prototype.

@@ -108,10 +108,12 @@ _UP_AXIS_TOOLTIP = (
     "- Same setting as the Up column of the asset list"
 )
 _INSTANCE_STROKES_TOOLTIP = (
-    "Merge painted placements into one PointInstancer per patch, which the game draws from one copy of each asset's "
-    "geometry instead of one replacement per blade.\n\n"
+    "Merge painted placements into PointInstancers, a few per patch, which the game draws from one copy of each "
+    "asset's geometry instead of one replacement per blade.\n\n"
     "- The stroke just painted stays as prims, so it can be tuned and undone in one step\n"
-    "- Painting the next stroke, or flooding, merges everything else; undoing that stroke gives it back as prims\n"
+    "- Painting the next stroke merges everything else, a little at a time in the moments after it; undoing that "
+    "stroke gives it back as prims\n"
+    "- Flooding and Instance All merge at once\n"
     "- Off, every placement stays a prim of its own"
 )
 _INSTANCE_ALL_TOOLTIP = (
@@ -254,6 +256,7 @@ class ScatterPane(_WorkspaceWidget):
         self._selection_turn_sub = self._controller.subscribe_selection_turn_changed(self._on_selection_turn_changed)
         self._stroke_committed_sub = self._controller.subscribe_stroke_committed(self._on_stroke_committed)
         self._history_stepped_sub = self._controller.subscribe_history_stepped(self._on_history_stepped)
+        self._merge_finished_sub = self._controller.subscribe_merge_finished(self._on_merge_finished)
         usd_context = omni.usd.get_context(context_name)
         self._stage_event_sub = (
             None
@@ -1065,7 +1068,7 @@ class ScatterPane(_WorkspaceWidget):
             self.__refresh_instancing_label()
 
     def _on_stroke_committed(self, _count: int, _erase: bool):
-        """Recount what is painted once a stroke or a flood has committed, since that is when the brush merges.
+        """Recount what is painted once a stroke or a flood has committed, since that is when the brush starts merging.
 
         Args:
             _count: Placements the stroke changed; the readout counts the whole stage instead.
@@ -1075,6 +1078,14 @@ class ScatterPane(_WorkspaceWidget):
 
     def _on_history_stepped(self):
         """Recount what is painted after an undo or a redo, which adds or removes scatter without a stroke."""
+        self.__refresh_instancing_label()
+
+    def _on_merge_finished(self):
+        """Recount what is painted once the merging that follows a stroke has stopped.
+
+        A stroke merges the strokes before it over the updates after it commits, so the count taken when it
+        committed still shows as loose what has since been instanced.
+        """
         self.__refresh_instancing_label()
 
     def _on_stage_event(self, event):
@@ -1204,6 +1215,7 @@ class ScatterPane(_WorkspaceWidget):
         self._selection_turn_sub = None
         self._stroke_committed_sub = None
         self._history_stepped_sub = None
+        self._merge_finished_sub = None
         self._stage_event_sub = None
         self._paint_sub = None
         self._erase_sub = None

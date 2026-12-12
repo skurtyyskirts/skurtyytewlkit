@@ -144,11 +144,13 @@ just painted for that reason; that stroke is tuned through the brush settings, s
 
 ## Instanced output
 
-With **Instance Strokes** on, the default, painted grass is stored as one `PointInstancer` per patch, which the game
-draws from one copy of each asset instead of one replacement per blade. The stroke just painted stays a set of
-prims, so it can be tuned live and undone in one step; painting the next stroke, or flooding, merges everything else
-into the instancers, and undoing that stroke gives the earlier one back as prims. The OUTPUT section counts how many
-placements are instanced and how many are still loose.
+With **Instance Strokes** on, the default, painted grass is stored as `PointInstancer`s, a few per patch, which the
+game draws from one copy of each asset instead of one replacement per blade. The stroke just painted stays a set of
+prims, so it can be tuned live and undone in one step. Painting the next stroke merges everything else into the
+instancers, a little at each update in the moments after it rather than all at mouse-up, so painting does not wait
+for it; undoing that stroke gives the earlier one back as prims. Doing anything else before the merge has finished
+leaves the rest as prims for the stroke after to take up. Flooding merges at once. The OUTPUT section counts how many
+placements are instanced and how many are still loose, and counts again when a merge has finished.
 
 - **Instance All** merges every loose placement of the edit layer now: the last stroke of a session, scatter painted
   before instancing existed, or a patch that was split

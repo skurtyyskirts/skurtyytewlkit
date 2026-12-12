@@ -25,16 +25,18 @@ from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
+import omni.kit.app
 import omni.kit.commands
 import omni.kit.test
 import omni.kit.undo
+from omni.flux.utils.common.interactive_usd_notices import begin_interaction, end_interaction
 from pxr import Gf, Sdf, Usd, UsdGeom
 
 from lightspeed.trex.scatter.core import commands as commands_module
 from lightspeed.trex.scatter.core import constants as constants_module
 from lightspeed.trex.scatter.core import controller as controller_module
-from lightspeed.trex.scatter.core.commands import ScatterStrokeKind
-from lightspeed.trex.scatter.core.placement import PlacementRecord, SceneScatterCost
+from lightspeed.trex.scatter.core.commands import ScatterStrokeCommand, ScatterStrokeKind
+from lightspeed.trex.scatter.core.placement import PlacementRecord, SceneScatterCost, author_placements
 from lightspeed.trex.scatter.core.settings import (
     Falloff,
     ScatterAssetEntry,
@@ -2614,6 +2616,51 @@ class TestScatterBrushControllerPreview(omni.kit.test.AsyncTestCase):
         self.preview_changed.reset_mock()
         return paths
 
+    def _paint_merging(self, count: int, start: int = 0) -> None:
+        """Author placements and commit them as a stroke that merges the strokes before it, as the brush does."""
+        records = [
+            PlacementRecord(
+                container_path=self._CONTAINER,
+                prim_name=f"s_{index:012x}",
+                asset_rel_path=_ROCK,
+                asset_abs_path=_ROCK,
+                translate=(float(index), 0.0, 0.0),
+                rotate_xyz=(0.0, 0.0, 0.0),
+                scale=(1.0, 1.0, 1.0),
+                brush_id="Default",
+            )
+            for index in range(start, start + count)
+        ]
+        author_placements(self.layer, records)
+        omni.kit.commands.execute(
+            "ScatterStrokeCommand",
+            context_name=self._CONTEXT,
+            layer_identifier=self.layer.identifier,
+            kind=ScatterStrokeKind.PLACE.value,
+            records=records,
+            already_applied=True,
+            instance_others=True,
+        )
+
+    def _paint_with_merging_left(self) -> ScatterStrokeCommand:
+        """Paint six placements, then two more in a stroke whose commit merges only one of the six."""
+        self._paint_merging(6)
+        # A commit already out of time that must merge one placement stands in for one that runs out after dozens.
+        with (
+            mock.patch.object(commands_module, "_COMMIT_MERGE_AT_LEAST", 1),
+            mock.patch.object(commands_module, "_COMMIT_MERGE_BUDGET", -1.0),
+        ):
+            self._paint_merging(2, start=6)
+        return omni.kit.undo.get_undo_stack()[-1].command
+
+    async def _until(self, done: Callable[[], bool]) -> None:
+        """Let the application update until ``done`` says so, failing the test when it never does."""
+        for _ in range(600):
+            if done():
+                return
+            await omni.kit.app.get_app().next_update_async()
+        self.fail("The application never reached the state the test waits for")
+
     async def test_begin_preview_with_a_placing_stroke_on_top_of_the_undo_stack_returns_true(self):
         # Arrange
         self._paint()
@@ -2786,6 +2833,88 @@ class TestScatterBrushControllerPreview(omni.kit.test.AsyncTestCase):
 
         # Assert
         self.preview_changed.assert_not_called()
+
+    async def test_begin_preview_of_a_stroke_with_merging_left_merges_the_rest_over_the_updates_after_it(self):
+        # Arrange
+        command = self._paint_with_merging_left()
+        merged_at_commit = command.instanced_count
+
+        # Act
+        self.controller.begin_preview(self._CONTEXT)
+        await self._until(lambda: not self.controller.merging_in_background)
+
+        # Assert
+        self.assertEqual(merged_at_commit, 1)
+        self.assertFalse(command.merge_pending)
+        self.assertEqual(command.instanced_count, 6)
+
+    async def test_merging_behind_the_preview_tells_subscribers_once_when_it_has_finished(self):
+        # Arrange
+        self._paint_with_merging_left()
+        finished = mock.Mock()
+        subscription = self.controller.subscribe_merge_finished(finished)
+        self.addCleanup(lambda: subscription)
+        self.controller.begin_preview(self._CONTEXT)
+
+        # Act
+        await self._until(lambda: not self.controller.merging_in_background)
+
+        # Assert
+        finished.assert_called_once_with()
+
+    async def test_begin_preview_of_a_stroke_with_nothing_left_to_merge_starts_no_merging(self):
+        # Arrange
+        self._paint_merging(3)
+        self._paint_merging(2, start=3)
+
+        # Act
+        self.controller.begin_preview(self._CONTEXT)
+
+        # Assert
+        self.assertFalse(self.controller.merging_in_background)
+
+    async def test_merging_behind_the_preview_waits_while_an_interaction_is_in_progress(self):
+        # Arrange
+        command = self._paint_with_merging_left()
+        token = begin_interaction(self.stage)
+        self.addCleanup(end_interaction, token)
+        self.controller.begin_preview(self._CONTEXT)
+
+        # Act
+        for _ in range(4):
+            await omni.kit.app.get_app().next_update_async()
+
+        # Assert
+        self.assertTrue(self.controller.merging_in_background)
+        self.assertTrue(command.merge_pending)
+        self.assertEqual(command.instanced_count, 1)
+
+    async def test_merging_behind_the_preview_stops_once_anything_else_is_done(self):
+        # Arrange
+        command = self._paint_with_merging_left()
+        self.controller.begin_preview(self._CONTEXT)
+        self._execute_another_command()
+
+        # Act
+        await self._until(lambda: not self.controller.merging_in_background)
+
+        # Assert - what the stroke had not merged stays loose, for the next stroke to merge
+        self.assertTrue(command.merge_pending)
+        self.assertEqual(command.instanced_count, 1)
+
+    async def test_destroy_while_merging_behind_the_preview_stops_the_merging(self):
+        # Arrange
+        command = self._paint_with_merging_left()
+        self.controller.begin_preview(self._CONTEXT)
+
+        # Act
+        self.controller.destroy()
+
+        # Assert
+        self.assertFalse(self.controller.merging_in_background)
+        self.assertEqual(command.instanced_count, 1)
+        # tearDown destroys the controller it finds, and a controller is destroyed once.
+        self.controller = controller_module.ScatterBrushController()
 
 
 class TestScatterBrushControllerSingleton(omni.kit.test.AsyncTestCase):

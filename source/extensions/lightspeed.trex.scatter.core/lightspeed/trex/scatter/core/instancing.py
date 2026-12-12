@@ -18,10 +18,14 @@
 from __future__ import annotations
 
 __all__ = [
+    "INSTANCER_ENTRY_LIMIT",
+    "MERGE_TIME_BUDGET",
+    "SMOOTH_MERGE_CHILD_LIMIT",
     "InstanceBlock",
     "InstancedEraser",
     "InstancedPool",
     "InstancingEdit",
+    "LooseMerge",
     "brush_spec_paths",
     "euler_xyz_to_quaternions",
     "instanced_entry_count",
@@ -39,6 +43,7 @@ __all__ = [
 import hashlib
 import itertools
 import re
+import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, fields
 
@@ -125,6 +130,37 @@ _LOG_PREFIX = "[lightspeed.trex.scatter.core]"
 # large stroke would otherwise flood it with.
 _CHANGE_LISTENERS: list[Callable[[Sdf.Layer, Sdf.Path], None]] = []
 
+MERGE_TIME_BUDGET = 0.008
+"""Seconds of one update a merge that is spread over updates may spend on the placements it merges.
+
+What it costs the stage to be told a container lost children comes on top, and follows the children the container
+holds rather than the placements merged: about 5 ms for 4,000.
+"""
+
+SMOOTH_MERGE_CHILD_LIMIT = 12000
+"""Most children a container may hold for its placements to be merged a slice at a time.
+
+Taking some of a prim's children away costs the number it holds, in the layer and again on the stage, however few
+go: measured at about 5 ms a slice for 4,000 children, 13 ms for 12,000 and 110 ms for 40,000. Past this size every
+slice would be a hitch of its own, and merging the whole stroke in one edit, as a pause, is the lesser evil.
+"""
+
+INSTANCER_ENTRY_LIMIT = 4096
+"""Entries an instancer holds before the next merge into its patch starts another one beside it.
+
+An instancer's entries are a dozen arrays, and an array is authored whole: adding a few entries to a patch of fifty
+thousand wrote, composed and compared fifty thousand, at every merge and every frame of an erase. With instancers this
+size a patch is several of them and each of those costs stays the same however large the field grows. One merge that
+brings more than this many placements still makes one instancer of them.
+"""
+
+# Seconds the layer takes to remove one child of a prim, for each child that prim holds: 25 ns, measured.
+_SIBLING_REMOVAL_COST = 25e-9
+# Seconds a placement costs after it has been read and before a step returns, whatever the container holds: its copy
+# into the snapshot that undo restores it from, and its entry in the viewport stand-in. Measured at 55 and 120 us.
+_SLICE_COST_PER_PLACEMENT = 175e-6
+_clock = time.perf_counter
+
 
 @dataclass
 class InstanceBlock:
@@ -209,6 +245,13 @@ class InstancingEdit:
     snapshot: Sdf.Layer
     """Anonymous layer holding the loose placements and every prototype the block needs, at their own paths."""
     loose_paths: tuple[str, ...] = ()
+    sibling_order: tuple[str, ...] = ()
+    """Names of the container's children, in order, when a merge began; empty for any other edit.
+
+    Placements are restored at the end of their container, which is not where a merge found them once the
+    container holds anything else: a stroke painted since, or the rest of a stroke merged only part way. Restoring
+    them puts every child this names back in this order, so undoing a merge leaves the layer as the merge found it.
+    """
 
     def instance(self, layer: Sdf.Layer) -> None:
         """Put the block into the instancer, creating it and its prototypes as needed, and remove the loose prims."""
@@ -237,6 +280,7 @@ class InstancingEdit:
             missing = [path for path in self.loose_paths if layer.GetPrimAtPath(path) is None]
             if missing:
                 restore_prims(layer, self.snapshot, missing)
+                _restore_child_order(layer, self.container_path, self.sibling_order)
 
 
 class InstancedPool:
@@ -378,6 +422,163 @@ class InstancedEraser:
         edit.block = InstanceBlock.concatenate([edit.block, current.take(erased)])
         _write_entries(self._layer, spec, current.take(~erased))
         return int(np.count_nonzero(erased))
+
+
+class LooseMerge:
+    """The loose placements a layer authored when this was created, on their way into their patches' instancers.
+
+    :meth:`step` merges them all, or as many as fit in the time it is given, so a stroke of thousands is merged over
+    the updates that follow it instead of holding the application still. What there is to merge is decided once,
+    here: a placement authored later, or split out of an instancer to be edited, is not this merge's to take.
+
+    Each patch gets one :class:`InstancingEdit`, which grows as its placements are merged and reverts all of them at
+    once. Neither the layer nor the stage is kept: a merge can outlive the stage it was started on, and must not
+    hold it open.
+    """
+
+    def __init__(
+        self,
+        layer: Sdf.Layer,
+        exclude: Iterable[str | Sdf.Path] = (),
+        prototype_roots: Iterable[Sdf.Path | str] | None = None,
+    ):
+        """
+        Args:
+            layer: Layer to merge in; only placements it authors are merged, into instancers it authors.
+            exclude: Placement paths to leave loose, such as the stroke still being previewed.
+            prototype_roots: Prototypes to merge under; None merges under every prototype.
+        """
+        # Per container, the names still to look at, last first so the next one is popped off the end.
+        self._pending: list[tuple[Sdf.Path, list[str]]] = []
+        self._edits: list[InstancingEdit] = []
+        self._by_patch: dict[tuple[Sdf.Path, Sdf.Path], InstancingEdit] = {}
+        # Per container, the names of its children as the merge found them, which un-merging restores.
+        self._order: dict[Sdf.Path, tuple[str, ...]] = {}
+        self._changed: set[Sdf.Path] = set()
+        self._largest_container = 0
+        meshes = layer.GetPrimAtPath(ROOTNODE_MESHES)
+        if meshes is None:
+            return
+        # By name under each parent, as text: a stroke excludes every placement it painted, and a path object for
+        # each of thousands is time spent at mouse-up.
+        excluded: dict[str, set[str]] = {}
+        for path in exclude:
+            parent, _, name = str(path).rpartition("/")
+            excluded.setdefault(parent, set()).add(name)
+        wanted = None if prototype_roots is None else {Sdf.Path(str(path)) for path in prototype_roots}
+        for prototype in meshes.nameChildren.values():
+            if wanted is not None and prototype.path not in wanted:
+                continue
+            for container in prototype.nameChildren.values():
+                if not container.name.startswith(CONTAINER_PREFIX) or IS_REMIX_SCATTER_ATTR not in container.attributes:
+                    continue
+                skip = excluded.get(str(container.path), ())
+                # keys(): iterating an Sdf children view yields the child specs, not their names.
+                children = list(container.nameChildren.keys())
+                names = [name for name in children if name.startswith(PLACEMENT_PREFIX) and name not in skip]
+                if not names:
+                    continue
+                names.reverse()
+                self._pending.append((container.path, names))
+                self._order[container.path] = tuple(children)
+                self._largest_container = max(self._largest_container, len(children))
+        self._pending.reverse()
+
+    @property
+    def done(self) -> bool:
+        """Whether nothing is left to merge."""
+        return not self._pending
+
+    @property
+    def edits(self) -> list[InstancingEdit]:
+        """The edits made so far; ``uninstance`` each in reverse order to undo them.
+
+        One per patch and instancer: a patch whose placements filled an instancer part way has one for each. The
+        list itself, which a later :meth:`step` adds to and whose edits it grows, so what is held on to here always
+        reverts everything merged so far.
+        """
+        return self._edits
+
+    @property
+    def merged_count(self) -> int:
+        """How many placements have been merged so far."""
+        return sum(len(edit.block) for edit in self._edits)
+
+    @property
+    def largest_container(self) -> int:
+        """Children of the fullest container holding something to merge, counted when the merge was created."""
+        return self._largest_container
+
+    @property
+    def changed_instancers(self) -> set[Sdf.Path]:
+        """The instancers the last :meth:`step` added entries to."""
+        return set(self._changed)
+
+    def stop(self) -> None:
+        """Give up what is left: those placements stay loose, for a later merge to take."""
+        self._pending.clear()
+
+    def step(
+        self, layer: Sdf.Layer, stage: Usd.Stage | None = None, deadline: float | None = None, at_least: int = 0
+    ) -> int:
+        """Merge the placements still to merge, or as many of them as there is time for.
+
+        Whatever a step merges is whole when it returns: those placements are entries of their instancer and no
+        longer prims, so the layer can be saved, or the merge undone, between any two steps.
+
+        Args:
+            layer: The layer the merge was created on.
+            stage: Stage the layer belongs to, so a new instancer does not take a name another layer already uses.
+            deadline: Value of the module clock to stop at, or None to merge everything. What the placements read
+                so far are still going to cost is counted before it is spent, so a step ends close to its deadline.
+            at_least: Placements to merge before the deadline is looked at, so a step always moves on and a merge
+                this small is done in one.
+
+        Returns:
+            How many placements this step merged.
+        """
+        self._changed = set()
+        merged = 0
+        with Sdf.ChangeBlock():
+            while self._pending:
+                container_path, names = self._pending[-1]
+                container = layer.GetPrimAtPath(container_path)
+                if container is None or not names:
+                    self._pending.pop()
+                    continue
+                candidates, out_of_time = _take_candidates(layer, container, names, deadline, at_least - merged)
+                if candidates:
+                    self._merge(layer, stage, container, candidates)
+                    merged += len(candidates)
+                if not names:
+                    self._pending.pop()
+                if out_of_time:
+                    break
+        return merged
+
+    def _merge(
+        self,
+        layer: Sdf.Layer,
+        stage: Usd.Stage | None,
+        container: Sdf.PrimSpec,
+        candidates: list[tuple[Sdf.PrimSpec, tuple[str, tuple]]],
+    ) -> None:
+        """Merge placements of one container into its instancer, and add them to the edit of their patch."""
+        # Decided now rather than when the merge was created: the instancer may have been erased empty, and so
+        # deleted, since the last step.
+        instancer_path = _instancer_path_for(layer, stage, container.path)
+        patch = (instancer_path, container.path)
+        known = self._by_patch.get(patch)
+        edit = _merge_edit(layer, container, candidates, instancer_path, None if known is None else known.snapshot)
+        edit.sibling_order = self._order.get(container.path, ())
+        edit.instance(layer)
+        self._changed.add(instancer_path)
+        if known is None:
+            self._by_patch[patch] = edit
+            self._edits.append(edit)
+            return
+        known.block = InstanceBlock.concatenate([known.block, edit.block])
+        known.loose_paths = known.loose_paths + edit.loose_paths
 
 
 def is_scatter_instancer(prim: Usd.Prim) -> bool:
@@ -526,25 +727,9 @@ def merge_loose_placements(
     Returns:
         The edits made, one per patch; ``uninstance`` each in reverse order to undo them.
     """
-    meshes = layer.GetPrimAtPath(ROOTNODE_MESHES)
-    if meshes is None:
-        return []
-    excluded = {Sdf.Path(str(path)) for path in exclude}
-    wanted = None if prototype_roots is None else {Sdf.Path(str(path)) for path in prototype_roots}
-    edits: list[InstancingEdit] = []
-    with Sdf.ChangeBlock():
-        for prototype in list(meshes.nameChildren.values()):
-            if wanted is not None and prototype.path not in wanted:
-                continue
-            for container in list(prototype.nameChildren.values()):
-                if not container.name.startswith(CONTAINER_PREFIX) or IS_REMIX_SCATTER_ATTR not in container.attributes:
-                    continue
-                edit = _merge_edit(layer, stage, container, excluded)
-                if edit is None:
-                    continue
-                edit.instance(layer)
-                edits.append(edit)
-    return edits
+    merge = LooseMerge(layer, exclude, prototype_roots)
+    merge.step(layer, stage)
+    return merge.edits
 
 
 def brush_spec_paths(layer: Sdf.Layer, brush_slug: str) -> list[Sdf.Path]:
@@ -672,8 +857,9 @@ def instanced_entry_count(stage: Usd.Stage, prototype_root: Sdf.Path | str) -> i
 def instancers_of_selection(stage: Usd.Stage, selected_paths: Iterable[Sdf.Path | str]) -> list[Sdf.Path]:
     """Return the instancers a selection names.
 
-    Selecting an instancer or anything inside it names that instancer; a scatter container or one of its placements
-    names the instancer the container merges into; a captured mesh or an instance names every instancer of its hash.
+    A patch is merged into as many instancers as its size takes, so a selection names patches: selecting an instancer
+    or anything inside it names every instancer of that patch; a scatter container or one of its placements names
+    the instancers the container merges into; a captured mesh or an instance names every instancer of its hash.
 
     Args:
         stage: Stage the selection belongs to.
@@ -703,12 +889,20 @@ def instancers_of_selection(stage: Usd.Stage, selected_paths: Iterable[Sdf.Path 
         elif top.name.endswith(PREVIEW_SUFFIX):
             # A blade clicked in the toolkit viewport is a prim of the instancer's viewport stand-in.
             shown = top.GetParentPath().AppendChild(top.name.removesuffix(PREVIEW_SUFFIX))
-            named = [prim for prim in instancers if prim.GetPath() == shown]
+            named = _instancers_of_patches(instancers, [prim for prim in instancers if prim.GetPath() == shown])
         else:
-            named = [prim for prim in instancers if prim.GetPath() == top] or instancers
+            named = (
+                _instancers_of_patches(instancers, [prim for prim in instancers if prim.GetPath() == top]) or instancers
+            )
         for prim in named:
             found[prim.GetPath()] = None
     return list(found)
+
+
+def _instancers_of_patches(instancers: Sequence[Usd.Prim], named: Sequence[Usd.Prim]) -> list[Usd.Prim]:
+    """Return every one of ``instancers`` that belongs to the patch of one of ``named``, in the order given."""
+    containers = {_container_name_of(prim) for prim in named}
+    return [prim for prim in instancers if _container_name_of(prim) in containers]
 
 
 def _container_name_of(instancer: Usd.Prim) -> str:
@@ -718,26 +912,64 @@ def _container_name_of(instancer: Usd.Prim) -> str:
     return str(value) if value else f"{CONTAINER_PREFIX}{instancer.GetName().removeprefix(INSTANCER_PREFIX)}"
 
 
-def _merge_edit(
-    layer: Sdf.Layer, stage: Usd.Stage | None, container: Sdf.PrimSpec, excluded: set[Sdf.Path]
-) -> InstancingEdit | None:
-    """Build the edit merging a container's loose placements into its instancer, without applying it."""
-    candidates = []
-    for child in container.nameChildren.values():
-        if not child.name.startswith(PLACEMENT_PREFIX) or child.path in excluded:
-            continue
-        signature = _instanceable_signature(child)
+def _take_candidates(
+    layer: Sdf.Layer, container: Sdf.PrimSpec, names: list[str], deadline: float | None, at_least: int
+) -> tuple[list[tuple[Sdf.PrimSpec, tuple[str, tuple]]], bool]:
+    """Take names off the end of ``names`` until they or the time run out, keeping the placements that can merge.
+
+    Args:
+        layer: Layer the container is authored in.
+        container: Container the names are children of.
+        names: Placement names still to look at, last first; the ones looked at are removed.
+        deadline: Value of the module clock to stop at, or None to look at every name.
+        at_least: Placements to keep before the deadline is looked at.
+
+    Returns:
+        The placements to merge, each with its signature, and whether the time ran out before the names did.
+    """
+    container_path = container.path
+    # What each placement kept is still going to cost once it has been read: its removal from the container, which
+    # follows how many children that holds, its snapshot and its stand-in entry.
+    after_read = (
+        0.0 if deadline is None else len(container.nameChildren) * _SIBLING_REMOVAL_COST + _SLICE_COST_PER_PLACEMENT
+    )
+    candidates: list[tuple[Sdf.PrimSpec, tuple[str, tuple]]] = []
+    while names:
+        child = layer.GetPrimAtPath(container_path.AppendChild(names.pop()))
+        signature = None if child is None else _instanceable_signature(child)
         if signature is not None:
             candidates.append((child, signature))
-    if not candidates:
-        return None
-    instancer_path = _instancer_path_for(layer, stage, container.path)
+        # Looked at after every name, kept or not: a container of placements that cannot merge still takes time.
+        if deadline is not None and len(candidates) >= at_least and _clock() + len(candidates) * after_read >= deadline:
+            return candidates, True
+    return candidates, False
+
+
+def _merge_edit(
+    layer: Sdf.Layer,
+    container: Sdf.PrimSpec,
+    candidates: Sequence[tuple[Sdf.PrimSpec, tuple[str, tuple]]],
+    instancer_path: Sdf.Path,
+    snapshot: Sdf.Layer | None = None,
+) -> InstancingEdit:
+    """Build the edit merging some of a container's loose placements into its instancer, without applying it.
+
+    Args:
+        layer: Layer the container is authored in.
+        container: Container the placements are children of.
+        candidates: Placements to merge, each with its signature.
+        instancer_path: Instancer the container merges into.
+        snapshot: Snapshot of an earlier edit of the same patch to add to, or None to start a new one.
+
+    Returns:
+        The edit; its snapshot is ``snapshot`` when one was given.
+    """
     loose_paths = [str(child.path) for child, _ in candidates]
-    snapshot = snapshot_prims(layer, loose_paths)
+    snapshot = snapshot_prims(layer, loose_paths, into=snapshot)
     instancer_spec = layer.GetPrimAtPath(instancer_path)
-    taken = set() if instancer_spec is None else set(read_block(instancer_spec).ids.tolist())
     count = len(candidates)
     block = InstanceBlock.empty(count)
+    block.ids = _entry_ids([child.name for child, _ in candidates], instancer_spec)
     prototypes = []
     for index, (child, signature) in enumerate(candidates):
         name = _prototype_name(signature)
@@ -748,11 +980,6 @@ def _merge_edit(
                 _copy_spec(layer, snapshot, prototype_path)
             else:
                 _author_prototype(snapshot, prototype_path, signature[0], layer, child.path)
-        entry_id = _id_for_name(child.name)
-        while entry_id in taken:
-            entry_id = _fresh_id(entry_id)
-        taken.add(entry_id)
-        block.ids[index] = entry_id
         _read_placement_values(child, block, index)
     block.prototypes = np.array(prototypes, dtype=object)
     return InstancingEdit(
@@ -1024,9 +1251,9 @@ def _author_prototype(
 def _instancer_path_for(layer: Sdf.Layer, stage: Usd.Stage | None, container_path: Sdf.Path) -> Sdf.Path:
     """Return the instancer a container's placements merge into in ``layer``.
 
-    That is the instancer the layer already authors for the container, or else the first free name: free in the layer,
-    and on the stage, because an instancer defined by another layer would have its entries replaced wholesale by any
-    array this layer authored over it.
+    That is the first instancer the layer already authors for the container that is not full, or else the first free
+    name: free in the layer, and on the stage, because an instancer defined by another layer would have its entries
+    replaced wholesale by any array this layer authored over it.
     """
     parent = container_path.GetParentPath()
     base = f"{INSTANCER_PREFIX}{container_path.name.removeprefix(CONTAINER_PREFIX)}"
@@ -1034,9 +1261,10 @@ def _instancer_path_for(layer: Sdf.Layer, stage: Usd.Stage | None, container_pat
         path = parent.AppendChild(base if index == 0 else f"{base}_{index}")
         spec = layer.GetPrimAtPath(path)
         if spec is not None:
-            if _is_instancer_spec(spec) and _string_attribute(spec, SCATTER_CONTAINER_ATTR) in (
-                "",
-                container_path.name,
+            if (
+                _is_instancer_spec(spec)
+                and _string_attribute(spec, SCATTER_CONTAINER_ATTR) in ("", container_path.name)
+                and _entry_count(spec) < INSTANCER_ENTRY_LIMIT
             ):
                 return path
             continue
@@ -1184,6 +1412,72 @@ def _fresh_id(seed: int) -> int:
     """Return another id derived from ``seed``, for the rare id two entries would otherwise share."""
     digest = int.from_bytes(hashlib.blake2b(str(seed).encode("utf-8"), digest_size=6).digest(), "big")
     return digest % _NAME_ID_LIMIT
+
+
+def _restore_child_order(layer: Sdf.Layer, container_path: Sdf.Path, order: Sequence[str]) -> None:
+    """Put the children of a container that ``order`` names back in that order, ahead of any it does not name.
+
+    Args:
+        layer: Layer the container is authored in.
+        container_path: Container whose children to order; nothing happens when the layer does not author it.
+        order: Child names in the order to restore; children it does not name keep their own order after them.
+    """
+    container = layer.GetPrimAtPath(container_path)
+    if container is None or not order:
+        return
+    children = container.nameChildren
+    # keys(): iterating an Sdf children view yields the child specs, not their names.
+    current = list(children.keys())
+    rank = {name: index for index, name in enumerate(order)}
+    unranked = len(rank)
+    # A stable sort, so the children the order does not name stay as they are among themselves.
+    wanted = sorted(current, key=lambda name: rank.get(name, unranked))
+    if wanted != current:
+        children[:] = [children[name] for name in wanted]
+
+
+def _entry_ids(names: Sequence[str], instancer_spec: Sdf.PrimSpec | None) -> np.ndarray:
+    """Return the id each placement gets as an entry: the one its name gives, or a fresh one where that is taken.
+
+    Taken means held by an entry of the instancer already, or given to a placement earlier in ``names``. That is
+    rare, so the ids are first checked all at once with numpy; the set of every id the instancer holds, which costs
+    the size of the patch to build, is only made when something does collide.
+
+    Args:
+        names: Placement names, in the order they become entries.
+        instancer_spec: Instancer they merge into, or None when it does not exist yet.
+
+    Returns:
+        (N,) int64 ids, none of them shared.
+    """
+    ids = np.array([_id_for_name(name) for name in names], dtype=np.int64)
+    held = np.empty(0, dtype=np.int64) if instancer_spec is None else _held_ids(instancer_spec)
+    if len(np.unique(ids)) == len(ids) and not np.isin(held, ids).any():
+        return ids
+    taken = set(held.tolist())
+    for index, named in enumerate(ids.tolist()):
+        entry_id = named
+        while entry_id in taken:
+            entry_id = _fresh_id(entry_id)
+        taken.add(entry_id)
+        ids[index] = entry_id
+    return ids
+
+
+def _entry_count(spec: Sdf.PrimSpec) -> int:
+    """Return how many entries an instancer spec authors, without reading them."""
+    positions = _default(spec.attributes, "positions")
+    return 0 if positions is None else len(positions)
+
+
+def _held_ids(spec: Sdf.PrimSpec) -> np.ndarray:
+    """Return the ids of an instancer's entries exactly as :func:`read_block` reads them, without the rest."""
+    positions = _column(spec, "positions", np.float64, 3)
+    count = 0 if positions is None else len(positions)
+    if not count:
+        return np.empty(0, dtype=np.int64)
+    ids = _column(spec, "ids", np.int64, 0, count)
+    return _unique_ids(ids if ids is not None else np.zeros(count, dtype=np.int64))
 
 
 def _unique_ids(ids: np.ndarray) -> np.ndarray:

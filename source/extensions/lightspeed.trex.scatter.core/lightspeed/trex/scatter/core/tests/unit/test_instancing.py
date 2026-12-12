@@ -17,12 +17,14 @@
 
 import pathlib
 import tempfile
+from unittest import mock
 
 import numpy as np
 import omni.kit.commands
 import omni.kit.test
 import omni.kit.undo
 from lightspeed.trex.scatter.core import commands as _commands
+from lightspeed.trex.scatter.core import instancing as _instancing
 from lightspeed.trex.scatter.core.constants import (
     CONTAINER_PREFIX,
     INSTANCED_ROTATIONS_ATTR,
@@ -37,6 +39,8 @@ from lightspeed.trex.scatter.core.constants import (
 )
 from lightspeed.trex.scatter.core.instancing import (
     InstancedEraser,
+    LooseMerge,
+    brush_spec_paths,
     euler_xyz_to_quaternions,
     instanced_entry_count,
     instanced_points,
@@ -48,7 +52,12 @@ from lightspeed.trex.scatter.core.instancing import (
     read_block,
     split_instancers,
 )
-from lightspeed.trex.scatter.core.placement import PlacementRecord, author_placements, scene_scatter_cost
+from lightspeed.trex.scatter.core.placement import (
+    PlacementRecord,
+    author_placements,
+    remove_placements,
+    scene_scatter_cost,
+)
 from lightspeed.trex.scatter.core.reapply import is_inside_instancer
 from lightspeed.trex.scatter.core.settings import EraseScope
 from lightspeed.trex.scatter.core.targets import ScatterTarget
@@ -574,6 +583,193 @@ class TestMergeAndSplit(omni.kit.test.AsyncTestCase):
         # Assert
         self.assertTrue(self._stage.GetPrimAtPath(_INSTANCER_PATH).HasAttribute(IS_REMIX_SCATTER_ATTR))
 
+    def _instancer_ids(self, path: str = _INSTANCER_PATH) -> list[int]:
+        prim = self._stage.GetPrimAtPath(path)
+        return sorted(UsdGeom.PointInstancer(prim).GetIdsAttr().Get()) if prim else []
+
+    async def test_loose_merge_stepped_two_at_a_time_ends_with_the_layer_one_merge_makes(self):
+        # Arrange - a deadline already past leaves each step the two placements it is asked to merge at least
+        self._paint(7)
+        whole = Usd.Stage.CreateInMemory()
+        whole.GetRootLayer().TransferContent(self._layer)
+        merge_loose_placements(whole.GetRootLayer(), whole)
+        merge = LooseMerge(self._layer)
+        steps = []
+
+        # Act
+        while not merge.done:
+            steps.append(merge.step(self._layer, self._stage, deadline=0.0, at_least=2))
+
+        # Assert
+        self.assertEqual(steps, [2, 2, 2, 1])
+        self.assertEqual(merge.merged_count, 7)
+        self.assertEqual(len(merge.edits), 1)
+        self.assertEqual(self._layer.ExportToString(), whole.GetRootLayer().ExportToString())
+
+    async def test_loose_merge_undone_after_stepping_gives_the_layer_back_as_it_was(self):
+        # Arrange
+        self._paint(5)
+        before = self._layer.ExportToString()
+        merge = LooseMerge(self._layer)
+        while not merge.done:
+            merge.step(self._layer, self._stage, deadline=0.0, at_least=2)
+
+        # Act
+        for edit in reversed(merge.edits):
+            edit.uninstance(self._layer)
+
+        # Assert
+        self.assertEqual(self._layer.ExportToString(), before)
+
+    async def test_uninstance_puts_merged_placements_back_among_the_ones_that_stayed_loose(self):
+        # Arrange - the second placement cannot be merged, so the first and the third come back around it
+        paths = self._paint(3)
+        hidden = self._layer.GetPrimAtPath(paths[1])
+        Sdf.AttributeSpec(hidden, "visibility", Sdf.ValueTypeNames.Token).default = "invisible"
+        before = self._layer.ExportToString()
+        edits = merge_loose_placements(self._layer, self._stage)
+
+        # Act
+        for edit in reversed(edits):
+            edit.uninstance(self._layer)
+
+        # Assert
+        self.assertEqual(self._layer.ExportToString(), before)
+
+    async def test_loose_merge_step_reports_the_instancers_it_added_entries_to(self):
+        # Arrange
+        self._paint(3)
+        merge = LooseMerge(self._layer)
+
+        # Act
+        merge.step(self._layer, self._stage, deadline=0.0, at_least=1)
+
+        # Assert
+        self.assertEqual(merge.changed_instancers, {Sdf.Path(_INSTANCER_PATH)})
+        self.assertFalse(merge.done)
+
+    async def test_loose_merge_leaves_placements_painted_after_it_was_created(self):
+        # Arrange
+        self._paint(3)
+        merge = LooseMerge(self._layer)
+        later = self._paint(2, start=3)
+
+        # Act
+        merged = merge.step(self._layer, self._stage)
+
+        # Assert
+        self.assertEqual(merged, 3)
+        self.assertTrue(merge.done)
+        for path in later:
+            self.assertIsNotNone(self._layer.GetPrimAtPath(path))
+
+    async def test_loose_merge_skips_a_placement_erased_since_it_was_created(self):
+        # Arrange
+        paths = self._paint(4)
+        merge = LooseMerge(self._layer)
+        remove_placements(self._layer, [paths[1]])
+
+        # Act
+        merged = merge.step(self._layer, self._stage)
+
+        # Assert
+        self.assertEqual(merged, 3)
+        self.assertEqual(self._instancer_ids(), [0, 2, 3])
+
+    async def test_loose_merge_stopped_part_way_leaves_the_rest_loose(self):
+        # Arrange
+        paths = self._paint(5)
+        merge = LooseMerge(self._layer)
+        merge.step(self._layer, self._stage, deadline=0.0, at_least=2)
+
+        # Act
+        merge.stop()
+
+        # Assert
+        self.assertTrue(merge.done)
+        self.assertEqual(merge.step(self._layer, self._stage), 0)
+        self.assertEqual(self._instancer_ids(), [0, 1])
+        for path in paths[2:]:
+            self.assertIsNotNone(self._layer.GetPrimAtPath(path))
+
+    async def test_loose_merge_counts_the_children_of_the_fullest_container_it_merges_in(self):
+        # Arrange - the excluded placements are children too: removing the others still costs their number
+        paths = self._paint(3)
+        self._paint(5, container_path=_OTHER_CONTAINER_PATH)
+
+        # Act
+        merge = LooseMerge(self._layer, exclude=paths[:2])
+
+        # Assert
+        self.assertEqual(merge.largest_container, 5)
+
+    async def test_merge_of_a_placement_whose_id_an_entry_already_holds_gives_it_a_fresh_one(self):
+        # Arrange - the same name painted again once the first placement of that name was merged
+        self._paint(1)
+        merge_loose_placements(self._layer, self._stage)
+        self._paint(1)
+
+        # Act
+        merge_loose_placements(self._layer, self._stage)
+
+        # Assert
+        ids = self._instancer_ids()
+        self.assertEqual(len(ids), 2)
+        self.assertEqual(len(set(ids)), 2)
+        self.assertIn(0, ids)
+
+    async def test_merge_into_a_full_instancer_starts_another_one_beside_it(self):
+        # Arrange - four entries fill an instancer here, standing in for the thousands that do
+        second = f"{_INSTANCER_PATH}_1"
+        with mock.patch.object(_instancing, "INSTANCER_ENTRY_LIMIT", 4):
+            self._paint(4)
+            merge_loose_placements(self._layer, self._stage)
+            self._paint(3, start=4)
+
+            # Act
+            edits = merge_loose_placements(self._layer, self._stage)
+
+        # Assert
+        self.assertEqual([str(edit.instancer_path) for edit in edits], [second])
+        self.assertEqual(self._instancer_ids(), [0, 1, 2, 3])
+        self.assertEqual(self._instancer_ids(second), [4, 5, 6])
+        self.assertEqual(brush_spec_paths(self._layer, "default"), [Sdf.Path(_INSTANCER_PATH), Sdf.Path(second)])
+
+    async def test_loose_merge_stepped_past_a_full_instancer_undoes_to_the_layer_it_started_from(self):
+        # Arrange
+        self._paint(6)
+        before = self._layer.ExportToString()
+        merge = LooseMerge(self._layer)
+        with mock.patch.object(_instancing, "INSTANCER_ENTRY_LIMIT", 4):
+            while not merge.done:
+                merge.step(self._layer, self._stage, deadline=0.0, at_least=2)
+        instancers = [str(edit.instancer_path) for edit in merge.edits]
+        merged_ids = [self._instancer_ids(path) for path in instancers]
+
+        # Act
+        for edit in reversed(merge.edits):
+            edit.uninstance(self._layer)
+
+        # Assert
+        self.assertEqual(instancers, [_INSTANCER_PATH, f"{_INSTANCER_PATH}_1"])
+        self.assertEqual(merged_ids, [[0, 1, 2, 3], [4, 5]])
+        self.assertEqual(self._layer.ExportToString(), before)
+
+    async def test_instancers_of_selection_with_one_instancer_of_a_patch_names_every_instancer_of_it(self):
+        # Arrange
+        second = f"{_INSTANCER_PATH}_1"
+        with mock.patch.object(_instancing, "INSTANCER_ENTRY_LIMIT", 4):
+            self._paint(4)
+            merge_loose_placements(self._layer, self._stage)
+            self._paint(3, start=4)
+            merge_loose_placements(self._layer, self._stage)
+
+        # Act
+        named = instancers_of_selection(self._stage, [second])
+
+        # Assert
+        self.assertEqual(named, [Sdf.Path(_INSTANCER_PATH), Sdf.Path(second)])
+
 
 class TestInstancingCommands(omni.kit.test.AsyncTestCase):
     async def setUp(self):
@@ -737,6 +933,163 @@ class TestInstancingCommands(omni.kit.test.AsyncTestCase):
         self.assertEqual(erased, [0, 2])
         self.assertEqual(restored, [0, 1, 2])
         self.assertEqual(self._entry_ids(), [0, 2])
+
+    def _place_after_a_stroke_of(self, count: int) -> list[PlacementRecord]:
+        """Paint ``count`` placements, if any, then two in a stroke whose commit merges only two of what is loose."""
+        if count:
+            self._place(self._records(count))
+        second = self._records(2, start=max(count, 100))
+        # A commit already out of time that must merge two placements stands in for one that runs out after dozens.
+        with (
+            mock.patch.object(_commands, "_COMMIT_MERGE_AT_LEAST", 2),
+            mock.patch.object(_commands, "_COMMIT_MERGE_BUDGET", -1.0),
+        ):
+            self._place(second)
+        return second
+
+    @staticmethod
+    def _last_command():
+        return omni.kit.undo.get_undo_stack()[-1].command
+
+    async def test_a_stroke_after_a_large_one_merges_part_of_it_and_leaves_the_rest_pending(self):
+        # Arrange
+        self._place(self._records(5))
+        second = self._records(2, start=5)
+
+        # Act
+        with (
+            mock.patch.object(_commands, "_COMMIT_MERGE_AT_LEAST", 2),
+            mock.patch.object(_commands, "_COMMIT_MERGE_BUDGET", -1.0),
+        ):
+            self._place(second)
+
+        # Assert
+        command = self._last_command()
+        self.assertEqual(self._entry_ids(), [0, 1])
+        self.assertTrue(command.merge_pending)
+        self.assertEqual(command.instanced_count, 2)
+        self.assertEqual(command.merged_instancers, {Sdf.Path(_INSTANCER_PATH)})
+
+    async def test_continue_merge_merges_what_the_stroke_left_until_none_is_pending(self):
+        # Arrange
+        second = self._place_after_a_stroke_of(5)
+        command = self._last_command()
+        changed = []
+
+        # Act
+        while command.merge_pending:
+            changed.append(command.continue_merge(deadline=0.0))
+
+        # Assert - a deadline already past merges one placement at each call
+        self.assertEqual(changed, [{Sdf.Path(_INSTANCER_PATH)}] * 3)
+        self.assertEqual(self._entry_ids(), [0, 1, 2, 3, 4])
+        for record in second:
+            self.assertIsNotNone(self._layer.GetPrimAtPath(record.prim_path))
+
+    async def test_continue_merge_with_nothing_pending_returns_no_instancer(self):
+        # Arrange
+        self._place(self._records(3))
+        self._place(self._records(2, start=3))
+
+        # Act
+        changed = self._last_command().continue_merge()
+
+        # Assert
+        self.assertEqual(changed, set())
+
+    async def test_undoing_both_strokes_after_a_merge_in_slices_leaves_the_layer_as_it_was_before_them(self):
+        # Arrange
+        before = self._layer.ExportToString()
+        self._place_after_a_stroke_of(5)
+        self._last_command().continue_merge()
+
+        # Act
+        omni.kit.undo.undo()
+        omni.kit.undo.undo()
+
+        # Assert
+        self.assertEqual(self._layer.ExportToString(), before)
+
+    async def test_undoing_a_stroke_whose_merge_was_part_way_gives_the_stroke_before_it_back_whole(self):
+        # Arrange
+        self._place(self._records(5))
+        after_first = self._layer.ExportToString()
+        with (
+            mock.patch.object(_commands, "_COMMIT_MERGE_AT_LEAST", 2),
+            mock.patch.object(_commands, "_COMMIT_MERGE_BUDGET", -1.0),
+        ):
+            self._place(self._records(2, start=5))
+        command = self._last_command()
+
+        # Act
+        omni.kit.undo.undo()
+
+        # Assert
+        self.assertEqual(self._layer.ExportToString(), after_first)
+        self.assertFalse(command.merge_pending)
+
+    async def test_undoing_a_stroke_whose_merge_filled_an_instancer_gives_the_stroke_before_it_back_as_it_was(self):
+        # Arrange - four entries fill an instancer here, so the six placements of the first stroke take two
+        self._place(self._records(6))
+        after_first = self._layer.ExportToString()
+        with mock.patch.object(_instancing, "INSTANCER_ENTRY_LIMIT", 4):
+            self._place_after_a_stroke_of(0)
+            command = self._last_command()
+            while command.merge_pending:
+                command.continue_merge(deadline=0.0)
+        instancers = sorted(str(path) for path in command.merged_instancers)
+
+        # Act
+        omni.kit.undo.undo()
+
+        # Assert
+        self.assertEqual(instancers, [_INSTANCER_PATH, f"{_INSTANCER_PATH}_1"])
+        self.assertEqual(self._layer.ExportToString(), after_first)
+
+    async def test_redoing_a_stroke_whose_merge_was_part_way_repeats_only_what_was_merged(self):
+        # Arrange
+        self._place_after_a_stroke_of(5)
+        command = self._last_command()
+        merged = self._layer.ExportToString()
+        omni.kit.undo.undo()
+
+        # Act
+        omni.kit.undo.redo()
+
+        # Assert
+        self.assertEqual(self._layer.ExportToString(), merged)
+        self.assertFalse(command.merge_pending)
+        self.assertEqual(command.continue_merge(), set())
+
+    async def test_a_stroke_into_a_container_too_full_for_slices_merges_the_stroke_before_it_whole(self):
+        # Arrange - seven children are too many here, standing in for the thousands that are
+        self._place(self._records(5))
+
+        # Act
+        with (
+            mock.patch.object(_commands, "SMOOTH_MERGE_CHILD_LIMIT", 3),
+            mock.patch.object(_commands, "_COMMIT_MERGE_AT_LEAST", 2),
+            mock.patch.object(_commands, "_COMMIT_MERGE_BUDGET", -1.0),
+        ):
+            self._place(self._records(2, start=5))
+
+        # Assert
+        self.assertEqual(self._entry_ids(), [0, 1, 2, 3, 4])
+        self.assertFalse(self._last_command().merge_pending)
+
+    async def test_continue_merge_once_the_layer_is_gone_merges_nothing_and_stops(self):
+        # Arrange - the merge holds neither the stage nor the layer, so both go when the test lets go of them
+        self._place_after_a_stroke_of(5)
+        command = self._last_command()
+        self._stage = None
+        self._layer = None
+
+        # Act
+        changed = command.continue_merge()
+
+        # Assert
+        self.assertEqual(changed, set())
+        self.assertFalse(command.merge_pending)
 
 
 __all__ = ["TestInstancingCommands", "TestInstancingConversions", "TestMergeAndSplit"]
