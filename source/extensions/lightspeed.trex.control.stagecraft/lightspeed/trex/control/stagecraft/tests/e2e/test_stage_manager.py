@@ -17,14 +17,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import gc
 from unittest.mock import patch
 
+import omni.kit.app
 import omni.kit.commands
 import omni.ui as ui
 import omni.usd as usd
-from carb.input import KEYBOARD_MODIFIER_FLAG_CONTROL, KeyboardInput
+from carb.input import KEYBOARD_MODIFIER_FLAG_CONTROL, KeyboardInput, MouseEventType
 from carb.settings import get_settings
+from lightspeed.common.constants import PARTICLE_SCHEMA_NAME
 from lightspeed.common.constants import LayoutFiles as _LayoutFiles
 from lightspeed.common.constants import WindowNames as _WindowNames
 from lightspeed.layer_manager.core import LayerManagerCore as _LayerManagerCore
@@ -37,7 +40,7 @@ from lightspeed.layer_manager.core import LayerType as _LayerType
 from lightspeed.trex.contexts import get_instance as _get_context_manager
 from lightspeed.trex.contexts.setup import Contexts
 from lightspeed.trex.properties_pane.widget import AssetReplacementsPane as _AssetReplacementsPane
-from lightspeed.trex.utils.widget.quicklayout import load_layout
+from lightspeed.trex.utils.widget.quicklayout import load_layout, subscribe_layout_loaded
 from omni.flux.custom_tags.core import CustomTagsCore as _CustomTagsCore
 from omni.flux.stage_manager.core import get_instance as _get_stage_manager_core_instance
 from omni.flux.utils.widget.resources import get_quicklayout_config as _get_quicklayout_config
@@ -47,6 +50,7 @@ from omni.kit.test import AsyncTestCase
 from omni.kit.test_suite.helpers import open_stage
 from omni.kit.ui_test.query import WidgetRef
 from omni.kit.ui_test import Vec2
+from omni.kit.ui_test.input import emulate_mouse
 from pxr import Sdf, Usd, UsdShade
 
 
@@ -97,6 +101,7 @@ _LIGHT_FILTER_SELECTION_PATHS = _LIGHT_PRIM_PATHS | {
 }
 _TARGET_MESH_PATH = "/RootNode/meshes/mesh_FEE1DEADF00D0001/mesh"
 _TARGET_MESH_INSTANCE_PATH = "/RootNode/instances/inst_FEE1DEADF00D0001_0/mesh"
+_EDITOR_WORKFLOW_TIMEOUT_SECONDS = 30
 
 
 class TestStageManagerPropertiesInteraction(AsyncTestCase):
@@ -107,12 +112,18 @@ class TestStageManagerPropertiesInteraction(AsyncTestCase):
         self.addCleanup(context_manager.set_current_context, previous_context)
         context_manager.set_current_context(Contexts.STAGE_CRAFT)
         await open_stage(_get_test_data("usd/project_example/combined.usda"))
-        load_layout(_get_quicklayout_config(_LayoutFiles.WORKSPACE_PAGE))
+        layout_task = load_layout(_get_quicklayout_config(_LayoutFiles.WORKSPACE_PAGE))
+        self.assertIsNotNone(layout_task)
+        await layout_task
         await ui_test.human_delay(10)
 
-        stage_manager_window = ui.Workspace.get_window(_WindowNames.STAGE_MANAGER)
-        self.assertIsNotNone(stage_manager_window)
-        self.assertTrue(stage_manager_window.visible)
+        for _ in range(120):
+            stage_manager_window = ui.Workspace.get_window(_WindowNames.STAGE_MANAGER)
+            if stage_manager_window is not None and stage_manager_window.visible:
+                break
+            await ui_test.human_delay(1)
+        else:
+            self.fail("Expected the Stage Manager window after the Stage Craft layout completed")
         await ui_test.human_delay(20)
 
     async def tearDown(self):
@@ -450,6 +461,255 @@ class TestStageManagerPropertiesInteraction(AsyncTestCase):
                 return obj
         return None
 
+    async def _collapse_editor_layer_root(self):
+        """Select the project root and hide the working layer through its expansion control."""
+        _LayerManagerCore(context_name="").set_edit_target_layer_of_type(_LayerType.replacement, do_undo=False)
+        editor = ui.Workspace.get_window(_WindowNames.PROPERTIES.value)
+        self.assertIsNotNone(editor)
+        await ui_test.find(_WindowNames.PROPERTIES.value).focus()
+        async with asyncio.timeout(_EDITOR_WORKFLOW_TIMEOUT_SECONDS):
+            while editor.docked and not editor.is_selected_in_dock():
+                await ui_test.wait_n_updates(1)
+            while not (pane := self._get_properties_pane()):
+                await ui_test.wait_n_updates(1)
+            manager = pane._layer_tree_widget
+            target_identifier = usd.get_context("").get_stage().GetEditTarget().GetLayer().identifier
+            while not (
+                manager._refresh_task
+                and manager._refresh_task.done()
+                and pane._layer_reveal_task
+                and pane._layer_reveal_task.done()
+                and not manager._loading_frame.visible
+                and manager._model.edit_target_layer
+                and manager._model.edit_target_layer.data["layer"].identifier == target_identifier
+            ):
+                await ui_test.wait_n_updates(1)
+        stage = usd.get_context("").get_stage()
+        root_identifier = stage.GetRootLayer().identifier
+        target_identifier = stage.GetEditTarget().GetLayer().identifier
+        self.assertNotEqual(root_identifier, target_identifier)
+        root_row = ui_test.find(f"{_WindowNames.PROPERTIES.value}//Frame/**/Frame[*].tooltip=='{root_identifier}'")
+        self.assertIsNotNone(root_row)
+        # WidgetRef.click() undocks its window, so send the real mouse input without changing the workspace.
+        await ui_test.emulate_mouse_move(root_row.center)
+        await ui_test.emulate_mouse_click()
+        async with asyncio.timeout(_EDITOR_WORKFLOW_TIMEOUT_SECONDS):
+            while [item.data["layer"].identifier for item in manager._layer_tree_widget.selection] != [root_identifier]:
+                await ui_test.wait_n_updates(1)
+        branch = next(
+            branch
+            for branch in ui_test.find_all(
+                f"{_WindowNames.PROPERTIES.value}//Frame/**/HStack[*].identifier=='expansion_stack'"
+            )
+            if abs(branch.center.y - root_row.center.y) < 8
+        )
+        await ui_test.emulate_mouse_move(branch.center)
+        await ui_test.emulate_mouse_click()
+        async with asyncio.timeout(_EDITOR_WORKFLOW_TIMEOUT_SECONDS):
+            while manager._layer_tree_widget.is_expanded(manager._model.get_item_children()[0]):
+                await ui_test.wait_n_updates(1)
+        return manager, root_identifier, target_identifier
+
+    async def _assert_editor_working_layer_revealed(self, manager, root_identifier, target_identifier):
+        """Wait for working-layer framing and verify that the root remains selected."""
+        pane = self._get_properties_pane()
+        self.assertIsNotNone(pane)
+        async with asyncio.timeout(_EDITOR_WORKFLOW_TIMEOUT_SECONDS):
+            while True:
+                tree = manager._layer_tree_widget
+                if (
+                    not manager._refresh_task
+                    or not manager._refresh_task.done()
+                    or not pane._layer_reveal_task
+                    or not pane._layer_reveal_task.done()
+                    or manager._loading_frame.visible
+                    or (tree._selection_update_task and not tree._selection_update_task.done())
+                ):
+                    await ui_test.wait_n_updates(1)
+                    continue
+                viewport = tree._tree_scroll_frame
+                target = manager._model.edit_target_layer
+                visible = list(tree.iter_visible_items())
+                if target in visible and target.data["layer"].identifier == target_identifier:
+                    top = visible.index(target) * manager._delegate.row_height
+                    ancestors_expanded = True
+                    ancestor = target.parent
+                    while ancestor:
+                        ancestors_expanded &= manager._layer_tree_widget.is_expanded(ancestor)
+                        ancestor = ancestor.parent
+                    if (
+                        ancestors_expanded
+                        and viewport.computed_height > 0
+                        and abs(tree._tree_frame.screen_position_y - viewport.screen_position_y + viewport.scroll_y) < 1
+                        and viewport.scroll_y <= top
+                        and top + manager._delegate.row_height <= viewport.scroll_y + viewport.computed_height
+                    ):
+                        break
+                await ui_test.wait_n_updates(1)
+        self.assertEqual(
+            [root_identifier], [item.data["layer"].identifier for item in manager._layer_tree_widget.selection]
+        )
+        self.assertEqual(target_identifier, usd.get_context("").get_stage().GetEditTarget().GetLayer().identifier)
+        self.assertTrue(target.data["authoring"])
+        self.assertEqual(
+            1,
+            len(ui_test.find_all(f"{_WindowNames.PROPERTIES.value}//Frame/**/Image[*].name=='LayerActive'")),
+        )
+
+    async def test_editor_dock_tab_return_reveals_working_layer_without_changing_selection(self):
+        """Reveal the working layer when returning to Editor's dock tab without selecting its row."""
+        # Dock the real Editor and Stage Manager together and begin on the Editor tab.
+        editor = ui.Workspace.get_window(_WindowNames.PROPERTIES.value)
+        other = ui.Workspace.get_window(_WindowNames.STAGE_MANAGER.value)
+        self.assertIsNotNone(editor)
+        self.assertIsNotNone(other)
+        self.addCleanup(ui.Workspace.restore_workspace, ui.Workspace.dump_workspace())
+        other.dock_in(editor, ui.DockPosition.SAME)
+        async with asyncio.timeout(_EDITOR_WORKFLOW_TIMEOUT_SECONDS):
+            while not (other.docked and other.dock_id == editor.dock_id):
+                await ui_test.wait_n_updates(1)
+        manager, root_identifier, target_identifier = await self._collapse_editor_layer_root()
+        pane = self._get_properties_pane()
+        self.assertIsNotNone(pane)
+        self.assertTrue(ui.Workspace.get_window(_WindowNames.PROPERTIES.value).docked)
+
+        # Leave Editor, then return through native tab activation without another pane show call.
+        await ui_test.find(_WindowNames.STAGE_MANAGER.value).focus()
+        async with asyncio.timeout(_EDITOR_WORKFLOW_TIMEOUT_SECONDS):
+            while not ui.Workspace.get_window(_WindowNames.STAGE_MANAGER.value).is_selected_in_dock():
+                await ui_test.wait_n_updates(1)
+        self.assertFalse(ui.Workspace.get_window(_WindowNames.PROPERTIES.value).is_selected_in_dock())
+        await ui_test.find(_WindowNames.PROPERTIES.value).focus()
+        async with asyncio.timeout(_EDITOR_WORKFLOW_TIMEOUT_SECONDS):
+            while not ui.Workspace.get_window(_WindowNames.PROPERTIES.value).is_selected_in_dock():
+                await ui_test.wait_n_updates(1)
+
+        # The active layer becomes visible while the user's root-row selection is retained.
+        await self._assert_editor_working_layer_revealed(manager, root_identifier, target_identifier)
+
+        # A click accepted during the next dock-return reveal must supersede the earlier root selection.
+        target_row = ui_test.find(f"{_WindowNames.PROPERTIES.value}//Frame/**/Frame[*].tooltip=='{target_identifier}'")
+        self.assertIsNotNone(target_row)
+        target_position = target_row.center
+        await ui_test.emulate_mouse_move(target_position)
+        await ui_test.find(_WindowNames.STAGE_MANAGER.value).focus()
+        self.assertFalse(editor.is_selected_in_dock())
+        previous_reveal = pane._layer_reveal_task
+        editor.focus()
+        async with asyncio.timeout(_EDITOR_WORKFLOW_TIMEOUT_SECONDS):
+            while not editor.is_selected_in_dock() or pane._layer_reveal_task is previous_reveal:
+                await ui_test.wait_n_updates(1)
+        clicked = asyncio.Event()
+
+        def on_selection_changed(items):
+            if [item.data["layer"].identifier for item in items] == [target_identifier]:
+                clicked.set()
+
+        selection_subscription = manager._layer_tree_widget.subscribe_selection_changed(on_selection_changed)
+        try:
+            # Deliver press and release on successive input updates, without the click helper's extra pacing frames.
+            await emulate_mouse(MouseEventType.LEFT_BUTTON_DOWN, target_position)
+            await ui_test.wait_n_updates(1)
+            await emulate_mouse(MouseEventType.LEFT_BUTTON_UP, target_position)
+            async with asyncio.timeout(_EDITOR_WORKFLOW_TIMEOUT_SECONDS):
+                await clicked.wait()
+                while (
+                    not pane._layer_reveal_task.done()
+                    or not manager._refresh_task.done()
+                    or (
+                        manager._layer_tree_widget._selection_update_task
+                        and not manager._layer_tree_widget._selection_update_task.done()
+                    )
+                ):
+                    await ui_test.wait_n_updates(1)
+        finally:
+            del selection_subscription
+        self.assertEqual(
+            [target_identifier], [item.data["layer"].identifier for item in manager._layer_tree_widget.selection]
+        )
+        self.assertEqual(target_identifier, usd.get_context("").get_stage().GetEditTarget().GetLayer().identifier)
+
+    async def test_editor_layout_returns_reveal_working_layer_without_changing_selection(self):
+        """Reveal the working layer after repeated Home and Ingestion round trips."""
+        extension_manager = omni.kit.app.get_app().get_extension_manager()
+        previous_extensions = {
+            name: extension_manager.is_extension_enabled(name)
+            for name in (
+                "lightspeed.trex.control.ingestcraft",
+                "lightspeed.trex.viewports.ingestcraft.bundle",
+            )
+        }
+        ingestion_context = usd.get_context(Contexts.INGEST_CRAFT.value)
+        previous_stage = ingestion_context.get_stage() if ingestion_context else None
+        # Keep a pre-existing stage alive if enabling Ingestion replaces the context's stage.
+        stage_cache = Usd.StageCache()
+        if previous_stage is not None:
+            stage_cache.Insert(previous_stage)
+        try:
+            for _ in range(2):
+                for departure, return_control, destination in (
+                    ("Home", "Resume", _WindowNames.HOME_PAGE),
+                    ("Ingestion", "Modding", _WindowNames.INGESTCRAFT),
+                ):
+                    with self.subTest(departure=departure):
+                        # Keep a non-working layer selected and hide the working layer before leaving Modding.
+                        manager, root_identifier, target_identifier = await self._collapse_editor_layer_root()
+                        departure_button = ui_test.find(
+                            f"{_WindowNames.SIDEBAR}//Frame/**/Image[*].name=='{departure}'"
+                        )
+                        self.assertIsNotNone(departure_button)
+                        layout_loaded = asyncio.Event()
+                        layout_subscription = subscribe_layout_loaded(layout_loaded.set)
+                        try:
+                            async with asyncio.timeout(_EDITOR_WORKFLOW_TIMEOUT_SECONDS):
+                                await departure_button.click()
+                                # Destination windows can appear before their docking layout has finished loading.
+                                await layout_loaded.wait()
+                                while not (
+                                    (window := ui.Workspace.get_window(destination))
+                                    and window.visible
+                                    and (not window.docked or window.is_selected_in_dock())
+                                ):
+                                    await ui_test.wait_n_updates(1)
+                        finally:
+                            del layout_subscription
+
+                        # Use the real Resume or Modding control to restore the Editor workspace.
+                        selector = (
+                            f"{_WindowNames.HOME_PAGE}//Frame/**/Button[*].text=='Resume'"
+                            if return_control == "Resume"
+                            else f"{_WindowNames.SIDEBAR}//Frame/**/Image[*].name=='Modding'"
+                        )
+                        return_button = ui_test.find(selector)
+                        self.assertIsNotNone(return_button)
+                        self.assertTrue(return_button.widget.enabled)
+                        await return_button.click()
+                        editor = ui.Workspace.get_window(_WindowNames.PROPERTIES.value)
+                        async with asyncio.timeout(_EDITOR_WORKFLOW_TIMEOUT_SECONDS):
+                            while not (editor.visible and (not editor.docked or editor.is_selected_in_dock())):
+                                await ui_test.wait_n_updates(1)
+
+                        # The active indicator and viewport follow the edit target without changing row selection.
+                        await self._assert_editor_working_layer_revealed(manager, root_identifier, target_identifier)
+        finally:
+            # Release only resources acquired here, even when a navigation assertion fails.
+            ingestion_context = usd.get_context(Contexts.INGEST_CRAFT.value)
+            try:
+                if ingestion_context and ingestion_context.get_stage() != previous_stage:
+                    if previous_stage is not None:
+                        await ingestion_context.attach_stage_async(previous_stage)
+                    elif ingestion_context.get_stage():
+                        await ingestion_context.close_stage_async()
+            finally:
+                for name, was_enabled in previous_extensions.items():
+                    if not was_enabled and extension_manager.is_extension_enabled(name):
+                        extension_manager.set_extension_enabled_immediate(name, False)
+            self.assertEqual(previous_stage, ingestion_context.get_stage() if ingestion_context else None)
+            self.assertEqual(
+                previous_extensions,
+                {name: extension_manager.is_extension_enabled(name) for name in previous_extensions},
+            )
+
     async def _find_visible_property_add_buttons(self, minimum_count: int):
         button_selector = "**/Label[*].identifier=='item_add_button'"
         for _ in range(120):
@@ -586,6 +846,156 @@ class TestStageManagerPropertiesInteraction(AsyncTestCase):
             await self._wait_for_stage_manager_model_selection_paths(interaction, [], settle_frames=5)
             self.assertEqual([parent_path], usd_context.get_selection().get_selected_prim_paths())
             self.assertTrue(related_items)
+
+    async def test_remove_bound_material_emitter_preserves_mesh_selection_and_creation_actions(self):
+        """Keep mesh selection and both creation actions after a Materials-tab emitter removal."""
+        mesh_path = "/RootNode/meshes/mesh_0AB745B8BEE1F16B/mesh"
+        material_path = "/RootNode/Looks/mat_BC868CE5A075ABB1"
+        context = usd.get_context("")
+        stage = context.get_stage()
+        session_layer = stage.GetSessionLayer()
+        session_before = session_layer.ExportToString()
+        edit_target = stage.GetEditTarget()
+        stage.SetEditTarget(session_layer)
+        section_states = []
+
+        async def wait_for_state(condition, failure_message):
+            """Wait for the observed stage or UI state without changing selection."""
+            for _ in range(120):
+                if condition():
+                    return
+                await ui_test.human_delay(1)
+            self.fail(failure_message)
+
+        async def scroll_to_control(control):
+            """Keep the actual Properties control inside its owning scroll frame before clicking."""
+            scroll_frame = pane._root_scrolling_frame
+            control.widget.scroll_here_y(0.5)
+            for _ in range(2):
+                positions = []
+                for _ in range(60):
+                    await ui_test.human_delay(1)
+                    positions.append(control.center)
+                    if len(positions) >= 3 and positions[-1] == positions[-2] == positions[-3]:
+                        break
+                else:
+                    self.fail("Expected the Properties control to stop moving")
+                frame_top = scroll_frame.screen_position_y
+                frame_bottom = frame_top + scroll_frame.computed_height
+                if frame_top <= control.center.y <= frame_bottom:
+                    return
+                scroll_frame.scroll_y += control.center.y - (frame_top + frame_bottom) / 2
+            self.fail("Expected the Properties control to be inside the visible pane")
+
+        async def set_section_collapsed(header_text, section, collapsed):
+            """Apply one Properties section state through its real header control."""
+            if section.root.collapsed == collapsed:
+                return
+            header = ui_test.find(f"{_WindowNames.PROPERTIES.value}//Frame/**/Label[*].text=='{header_text}'")
+            self.assertIsNotNone(header)
+            await scroll_to_control(header)
+            await header.click()
+            await ui_test.human_delay()
+            await wait_for_state(
+                lambda: section.root.collapsed == collapsed,
+                f"Expected the {header_text} section to have collapsed={collapsed}",
+            )
+
+        try:
+            # Keep the real Properties pane open and unpinned while choosing a captured mesh row.
+            ui.Workspace.show_window(_WindowNames.PROPERTIES.value, True)
+            await wait_for_state(lambda: self._get_properties_pane() is not None, "Expected the live Properties pane")
+            pane = self._get_properties_pane()
+            self.assertFalse(pane._particle_properties_collapsable_frame.pinned)
+            sections = (
+                ("LAYERS", pane._layer_collapsable_frame),
+                ("OBJECT PROPERTIES", pane._mesh_properties_collapsable_frame),
+                ("MATERIAL PROPERTIES", pane._material_properties_collapsable_frame),
+                ("PARTICLE PROPERTIES", pane._particle_properties_collapsable_frame),
+            )
+            section_states = [(header_text, section, section.root.collapsed) for header_text, section in sections]
+            for header_text, section in sections:
+                await set_section_collapsed(header_text, section, header_text != "PARTICLE PROPERTIES")
+
+            interaction = await self._select_stage_manager_tab("Meshes", "RemixAllMeshesInteractionPlugin")
+            mesh_row = await self._input_stage_manager_search(mesh_path, mesh_path)
+            await self._wait_for_stage_manager_selectable_path(interaction, mesh_path)
+            await mesh_row.click()
+            await ui_test.human_delay()
+            await self._wait_for_usd_selection([mesh_path])
+            material = stage.GetPrimAtPath(material_path)
+            self.assertFalse(stage.GetPrimAtPath(mesh_path).HasAPI(PARTICLE_SCHEMA_NAME))
+            self.assertFalse(material.HasAPI(PARTICLE_SCHEMA_NAME))
+
+            # Create the bound material emitter through Properties without selecting its material row.
+            properties_query = f"{_WindowNames.PROPERTIES.value}//Frame/**"
+            create_frame = ui_test.find(f"{properties_query}/Frame[*].identifier=='frame_particle_create'")
+            mesh_button = ui_test.find(f"{properties_query}/Button[*].identifier=='create_mesh_emitter_button'")
+            material_button = ui_test.find(f"{properties_query}/Button[*].identifier=='create_material_emitter_button'")
+            self.assertIsNotNone(create_frame)
+            self.assertIsNotNone(mesh_button)
+            self.assertIsNotNone(material_button)
+            await wait_for_state(
+                lambda: create_frame.widget.visible and mesh_button.widget.enabled and material_button.widget.enabled,
+                "Expected both creation actions for the selected mesh",
+            )
+            await scroll_to_control(material_button)
+            await material_button.click()
+            await ui_test.human_delay()
+            await wait_for_state(
+                lambda: (
+                    material.HasAPI(PARTICLE_SCHEMA_NAME)
+                    and pane._particle_properties_widget.property_model.prim_paths == [material.GetPath()]
+                ),
+                "Expected Properties to create and display the bound material emitter",
+            )
+            self.assertEqual(context.get_selection().get_selected_prim_paths(), [mesh_path])
+
+            # Switch views and click the material row's removal icon without selecting that row first.
+            interaction = await self._select_stage_manager_tab("Materials", "RemixAllMaterialsInteractionPlugin")
+            material_row = await self._input_stage_manager_search("mat_BC868CE5A075ABB1", material_path)
+            await self._wait_for_stage_manager_selectable_path(interaction, material_path)
+            self.assertEqual(context.get_selection().get_selected_prim_paths(), [mesh_path])
+            remove_icons = []
+            for _ in range(120):
+                remove_icons = [
+                    icon
+                    for icon in ui_test.find_all(
+                        f"{_WindowNames.STAGE_MANAGER}//Frame/**/Image[*].name=='DeleteParticle'"
+                    )
+                    if icon.widget.visible
+                    and icon.widget.enabled
+                    and icon.position.y <= material_row.center.y <= icon.position.y + icon.size.y
+                ]
+                if remove_icons:
+                    break
+                await ui_test.human_delay(1)
+            self.assertEqual(len(remove_icons), 1, "Expected the bound material row's Remove Particle System action")
+            await remove_icons[0].click()
+            await ui_test.human_delay()
+
+            # The mesh must stay selected while the unpinned pane restores both actions, before any reselection.
+            for _ in range(120):
+                self.assertEqual(context.get_selection().get_selected_prim_paths(), [mesh_path])
+                if (
+                    not material.HasAPI(PARTICLE_SCHEMA_NAME)
+                    and create_frame.widget.visible
+                    and mesh_button.widget.enabled
+                    and material_button.widget.enabled
+                    and not pane._particle_properties_widget.property_model.prim_paths
+                ):
+                    break
+                await ui_test.human_delay(1)
+            else:
+                self.fail("Expected both emitter creation actions immediately after removing the material emitter")
+            self.assertFalse(pane._particle_properties_collapsable_frame.pinned)
+        finally:
+            try:
+                for header_text, section, collapsed in section_states:
+                    await set_section_collapsed(header_text, section, collapsed)
+            finally:
+                stage.SetEditTarget(edit_target)
+                session_layer.ImportFromString(session_before)
 
     async def test_focus_action_with_multiple_selected_prims_preserves_stage_manager_and_usd_selection(self):
         """Verify a selected row action preserves Stage Manager and USD multiselection."""

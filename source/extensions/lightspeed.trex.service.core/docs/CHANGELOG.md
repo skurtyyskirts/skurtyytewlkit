@@ -1,12 +1,16 @@
 # Changelog
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
-## [2.1.0]
+## [3.1.0]
 ### Added
 - Added the `/stagecraft/scatter` routes: `get_scatter_surfaces`, `get_scatter_groups`, `create_scatter_group`, `update_scatter_group` and `remove_scatter_group`, which let an MCP agent find captured surfaces such as grass from texture previews and fill them with ingested assets in amounts it can retune
 
 ### Changed
 - The ingested-asset listing test expects the `cube_textured` model and textures the example project now carries
+
+## [3.0.0]
+### Changed
+- REST requests default to the latest endpoint version and return HTTP 406 for unavailable versions.
 
 ## [2.0.2]
 ### Fixed

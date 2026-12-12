@@ -11,6 +11,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Made the per-stage lighting-mode setting key public as `get_lighting_mode_setting_key`.
 - Loaded the StageCraft viewport bundle in the extension tests so the Lighting menu lists the same rigs as in the app.
 
+## [1.9.4]
+### Changed
+- Added workflow coverage for revealing the working layer on layout and Editor dock-tab returns without changing row selection.
+- Restored workspace docking after Editor tab tests and waited for outbound layout completion before returning to Modding.
+- Covered a row click accepted while the working layer is being revealed on Editor dock-tab return.
+- Shared one timeout across Editor reveal and navigation workflow waits.
+- Restored Ingestion extension and stage state acquired by the layout navigation test, including on failure.
+- Kept Editor dock-return coverage separate from the shared layer widget's layer-deletion framing-race E2E.
+
+## [1.9.3]
+### Added
+- Cover material emitter removal preserving mesh selection and restoring Properties creation actions.
+
 ## [1.9.2]
 ### Changed
 - Migrated deprecated event stream subscriptions to Events 2.0 (`carb.eventdispatcher`).

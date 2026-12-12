@@ -170,18 +170,39 @@ class LayerTreeWidget:
         self._update_button_state()
 
     def show(self, value: bool):
-        """
-        Let the widget know if it's visible or not. This will internally enable/disabled the USD listener to reduce the
-        amount of resources used by the widget with it's not visible.
+        """Update visibility and USD listeners while preserving retained row selection.
+
+        Args:
+            value: Whether the widget is displayed.
         """
         if value == self._visible:
             return
         self._visible = value
-        if value:
-            self._selection.clear()
-            self._edit_target_identifier = None
+        if value and not self._model.get_item_children():
             self._select_edit_target_on_refresh = True
         self._model.enable_listeners(value)
+
+    async def frame_edit_target(self) -> None:
+        """Expand and frame the current edit target without changing row selection.
+
+        Wait for existing model and UI updates while the widget is displayed. The caller owns scheduling and
+        cancellation; this operation does not request a model refresh.
+        """
+        while self._visible and self._model.stage:
+            await kit.app.get_app().next_update_async()
+            await self._layer_tree_widget.wait_for_model_change_sync()
+            if self._loading_frame.visible or (self._refresh_task and not self._refresh_task.done()):
+                continue
+            target = self._model.edit_target_layer
+            if target:
+                parent = target.parent
+                while parent:
+                    self._tree_expanded[parent.data["layer"].identifier] = True
+                    parent = parent.parent
+                await self._layer_tree_widget.frame_items([target])
+                if target is not self._model.edit_target_layer:
+                    continue
+            return
 
     def __create_ui(self):
         with ui.VStack():
@@ -195,6 +216,7 @@ class LayerTreeWidget:
                                 self._model,
                                 self._delegate,
                                 alternating_rows=False,
+                                horizontal_scrollbar_policy=ui.ScrollBarPolicy.SCROLLBAR_ALWAYS_OFF,
                                 row_height=self._delegate.row_height,
                                 select_all_children=False,
                                 frame_selection=False,
@@ -368,6 +390,10 @@ class LayerTreeWidget:
         if not self._loading_frame:
             return
         if started:
+            # A restore from an earlier refresh would clear the guard while this refresh replaces its items.
+            if self._refresh_task:
+                self._refresh_task.cancel()
+                self._refresh_task = None
             self._refresh_selection_pending = True
         self._loading_frame.visible = started
         self._layer_tree_widget.visible = not started

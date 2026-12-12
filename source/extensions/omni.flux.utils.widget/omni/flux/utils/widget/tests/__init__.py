@@ -25,6 +25,7 @@ from .unit.test_color_gradient_widget import TestColorGradientWidgetLogic
 from .unit.test_gradient import TestGradientUtils
 from .unit.test_grouped_keys_model import TestInMemoryGroupedKeysModel
 from .unit.test_prim_string_field import TestUsdPrimNameFieldStyle
+from .unit.test_opengl_scene_view import TestOpenGLSceneViewRefresher
 from .unit.test_drag_field import TestBoundedNumericDragBase
 from .unit.test_resources import TestResources
 from .unit.test_scrolling_tree_widget import TestScrollingTreeWidget
@@ -47,6 +48,7 @@ __all__ = [
     "TestGradientUtils",
     "TestHoverHelper",
     "TestInMemoryGroupedKeysModel",
+    "TestOpenGLSceneViewRefresher",
     "TestPropertyCollapsableFrame",
     "TestResources",
     "TestScrollingTreeWidget",

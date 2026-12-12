@@ -2,6 +2,26 @@
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [1.16.1]
+### Fixed
+- Kept row selection when a layer refresh starts before the previous refresh has restored it.
+
+## [1.16.0]
+### Added
+- Added `frame_edit_target()` to expand and scroll to the current USD edit target while preserving row selection.
+- Covered stage closure during loading and real layer deletion during edit-target framing.
+
+### Fixed
+- Preserved row selection when redisplaying a populated layer tree.
+- Stopped the framing-race test's reveal task before fixture teardown, including on failure.
+
+## [1.15.9]
+### Fixed
+- Kept layer action icons within the visible panel while layer names scroll independently.
+
+### Changed
+- Strengthened narrow-panel regression coverage to wait for rendered controls and exercise layer-name scrolling.
+
 ## [1.15.8]
 ### Changed
 - Migrated deprecated event stream subscriptions to Events 2.0 (`carb.eventdispatcher`).
