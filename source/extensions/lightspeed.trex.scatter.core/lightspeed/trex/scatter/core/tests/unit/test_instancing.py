@@ -588,7 +588,7 @@ class TestMergeAndSplit(omni.kit.test.AsyncTestCase):
         return sorted(UsdGeom.PointInstancer(prim).GetIdsAttr().Get()) if prim else []
 
     async def test_loose_merge_stepped_two_at_a_time_ends_with_the_layer_one_merge_makes(self):
-        # Arrange - a deadline already past leaves each step the two placements it is asked to merge at least
+        # Arrange
         self._paint(7)
         whole = Usd.Stage.CreateInMemory()
         whole.GetRootLayer().TransferContent(self._layer)
@@ -598,7 +598,7 @@ class TestMergeAndSplit(omni.kit.test.AsyncTestCase):
 
         # Act
         while not merge.done:
-            steps.append(merge.step(self._layer, self._stage, deadline=0.0, at_least=2))
+            steps.append(merge.step(self._layer, self._stage, 2))
 
         # Assert
         self.assertEqual(steps, [2, 2, 2, 1])
@@ -612,7 +612,7 @@ class TestMergeAndSplit(omni.kit.test.AsyncTestCase):
         before = self._layer.ExportToString()
         merge = LooseMerge(self._layer)
         while not merge.done:
-            merge.step(self._layer, self._stage, deadline=0.0, at_least=2)
+            merge.step(self._layer, self._stage, 2)
 
         # Act
         for edit in reversed(merge.edits):
@@ -642,7 +642,7 @@ class TestMergeAndSplit(omni.kit.test.AsyncTestCase):
         merge = LooseMerge(self._layer)
 
         # Act
-        merge.step(self._layer, self._stage, deadline=0.0, at_least=1)
+        merge.step(self._layer, self._stage, 1)
 
         # Assert
         self.assertEqual(merge.changed_instancers, {Sdf.Path(_INSTANCER_PATH)})
@@ -680,7 +680,7 @@ class TestMergeAndSplit(omni.kit.test.AsyncTestCase):
         # Arrange
         paths = self._paint(5)
         merge = LooseMerge(self._layer)
-        merge.step(self._layer, self._stage, deadline=0.0, at_least=2)
+        merge.step(self._layer, self._stage, 2)
 
         # Act
         merge.stop()
@@ -691,6 +691,48 @@ class TestMergeAndSplit(omni.kit.test.AsyncTestCase):
         self.assertEqual(self._instancer_ids(), [0, 1])
         for path in paths[2:]:
             self.assertIsNotNone(self._layer.GetPrimAtPath(path))
+
+    async def test_loose_merge_trim_merges_all_but_the_newest_placements_it_is_told_to_keep(self):
+        # Arrange
+        paths = self._paint(7)
+        merge = LooseMerge(self._layer)
+
+        # Act
+        merged = merge.trim(self._layer, self._stage, keep=3)
+
+        # Assert
+        self.assertEqual(merged, 4)
+        self.assertEqual(self._instancer_ids(), [0, 1, 2, 3])
+        self.assertFalse(merge.done)
+        for path in paths[4:]:
+            self.assertIsNotNone(self._layer.GetPrimAtPath(path))
+
+    async def test_loose_merge_trim_of_fewer_placements_than_it_keeps_merges_nothing(self):
+        # Arrange
+        self._paint(3)
+        merge = LooseMerge(self._layer)
+
+        # Act
+        merged = merge.trim(self._layer, self._stage, keep=5)
+
+        # Assert
+        self.assertEqual(merged, 0)
+        self.assertEqual(self._instancer_ids(), [])
+        self.assertFalse(merge.done)
+
+    async def test_loose_merge_step_counts_a_placement_that_cannot_be_merged_as_one_it_looked_at(self):
+        # Arrange - none of these can be merged, and finding that out takes as long as merging one would
+        for path in self._paint(4):
+            hidden = self._layer.GetPrimAtPath(path)
+            Sdf.AttributeSpec(hidden, "visibility", Sdf.ValueTypeNames.Token).default = "invisible"
+        merge = LooseMerge(self._layer)
+
+        # Act
+        merged = merge.step(self._layer, self._stage, 1)
+
+        # Assert - it looked at the one placement it was asked to and left the other three for the next step
+        self.assertEqual(merged, 0)
+        self.assertFalse(merge.done)
 
     async def test_loose_merge_counts_the_children_of_the_fullest_container_it_merges_in(self):
         # Arrange - the excluded placements are children too: removing the others still costs their number
@@ -742,7 +784,7 @@ class TestMergeAndSplit(omni.kit.test.AsyncTestCase):
         merge = LooseMerge(self._layer)
         with mock.patch.object(_instancing, "INSTANCER_ENTRY_LIMIT", 4):
             while not merge.done:
-                merge.step(self._layer, self._stage, deadline=0.0, at_least=2)
+                merge.step(self._layer, self._stage, 2)
         instancers = [str(edit.instancer_path) for edit in merge.edits]
         merged_ids = [self._instancer_ids(path) for path in instancers]
 
@@ -935,15 +977,12 @@ class TestInstancingCommands(omni.kit.test.AsyncTestCase):
         self.assertEqual(self._entry_ids(), [0, 2])
 
     def _place_after_a_stroke_of(self, count: int) -> list[PlacementRecord]:
-        """Paint ``count`` placements, if any, then two in a stroke whose commit merges only two of what is loose."""
+        """Paint ``count`` placements, if any, then two in a stroke whose commit leaves what is loose to be merged."""
         if count:
             self._place(self._records(count))
         second = self._records(2, start=max(count, 100))
-        # A commit already out of time that must merge two placements stands in for one that runs out after dozens.
-        with (
-            mock.patch.object(_commands, "_COMMIT_MERGE_AT_LEAST", 2),
-            mock.patch.object(_commands, "_COMMIT_MERGE_BUDGET", -1.0),
-        ):
+        # A commit that merges nothing itself stands in for one whose strokes before it are too many to merge then.
+        with mock.patch.object(_commands, "_COMMIT_MERGE_AT_MOST", 0):
             self._place(second)
         return second
 
@@ -951,24 +990,21 @@ class TestInstancingCommands(omni.kit.test.AsyncTestCase):
     def _last_command():
         return omni.kit.undo.get_undo_stack()[-1].command
 
-    async def test_a_stroke_after_a_large_one_merges_part_of_it_and_leaves_the_rest_pending(self):
-        # Arrange
+    async def test_a_stroke_after_one_too_large_to_merge_at_mouse_up_leaves_all_of_it_pending(self):
+        # Arrange - more than one placement is too many here, standing in for the dozens that are
         self._place(self._records(5))
         second = self._records(2, start=5)
 
         # Act
-        with (
-            mock.patch.object(_commands, "_COMMIT_MERGE_AT_LEAST", 2),
-            mock.patch.object(_commands, "_COMMIT_MERGE_BUDGET", -1.0),
-        ):
+        with mock.patch.object(_commands, "_COMMIT_MERGE_AT_MOST", 1):
             self._place(second)
 
         # Assert
         command = self._last_command()
-        self.assertEqual(self._entry_ids(), [0, 1])
+        self.assertEqual(self._entry_ids(), [])
         self.assertTrue(command.merge_pending)
-        self.assertEqual(command.instanced_count, 2)
-        self.assertEqual(command.merged_instancers, {Sdf.Path(_INSTANCER_PATH)})
+        self.assertEqual(command.instanced_count, 0)
+        self.assertEqual(command.merged_instancers, set())
 
     async def test_continue_merge_merges_what_the_stroke_left_until_none_is_pending(self):
         # Arrange
@@ -978,9 +1014,9 @@ class TestInstancingCommands(omni.kit.test.AsyncTestCase):
 
         # Act
         while command.merge_pending:
-            changed.append(command.continue_merge(deadline=0.0))
+            changed.append(command.continue_merge(2))
 
-        # Assert - a deadline already past merges one placement at each call
+        # Assert - two placements at each call, and the fifth at the last
         self.assertEqual(changed, [{Sdf.Path(_INSTANCER_PATH)}] * 3)
         self.assertEqual(self._entry_ids(), [0, 1, 2, 3, 4])
         for record in second:
@@ -1014,12 +1050,9 @@ class TestInstancingCommands(omni.kit.test.AsyncTestCase):
         # Arrange
         self._place(self._records(5))
         after_first = self._layer.ExportToString()
-        with (
-            mock.patch.object(_commands, "_COMMIT_MERGE_AT_LEAST", 2),
-            mock.patch.object(_commands, "_COMMIT_MERGE_BUDGET", -1.0),
-        ):
-            self._place(self._records(2, start=5))
+        self._place_after_a_stroke_of(0)
         command = self._last_command()
+        command.continue_merge(2)
 
         # Act
         omni.kit.undo.undo()
@@ -1036,7 +1069,7 @@ class TestInstancingCommands(omni.kit.test.AsyncTestCase):
             self._place_after_a_stroke_of(0)
             command = self._last_command()
             while command.merge_pending:
-                command.continue_merge(deadline=0.0)
+                command.continue_merge(1)
         instancers = sorted(str(path) for path in command.merged_instancers)
 
         # Act
@@ -1050,6 +1083,7 @@ class TestInstancingCommands(omni.kit.test.AsyncTestCase):
         # Arrange
         self._place_after_a_stroke_of(5)
         command = self._last_command()
+        command.continue_merge(2)
         merged = self._layer.ExportToString()
         omni.kit.undo.undo()
 
@@ -1068,14 +1102,28 @@ class TestInstancingCommands(omni.kit.test.AsyncTestCase):
         # Act
         with (
             mock.patch.object(_commands, "SMOOTH_MERGE_CHILD_LIMIT", 3),
-            mock.patch.object(_commands, "_COMMIT_MERGE_AT_LEAST", 2),
-            mock.patch.object(_commands, "_COMMIT_MERGE_BUDGET", -1.0),
+            mock.patch.object(_commands, "_COMMIT_MERGE_AT_MOST", 0),
         ):
             self._place(self._records(2, start=5))
 
         # Assert
         self.assertEqual(self._entry_ids(), [0, 1, 2, 3, 4])
         self.assertFalse(self._last_command().merge_pending)
+
+    async def test_a_stroke_with_more_loose_placements_before_it_than_it_may_leave_merges_the_oldest_at_once(self):
+        # Arrange - three placements may be left for later here, standing in for the thousands that may
+        self._place(self._records(8))
+
+        # Act
+        with (
+            mock.patch.object(_commands, "_LOOSE_BACKLOG_LIMIT", 3),
+            mock.patch.object(_commands, "_COMMIT_MERGE_AT_MOST", 0),
+        ):
+            self._place(self._records(2, start=100))
+
+        # Assert - the five oldest at once, to get down to three, which are left for later
+        self.assertEqual(self._entry_ids(), [0, 1, 2, 3, 4])
+        self.assertTrue(self._last_command().merge_pending)
 
     async def test_continue_merge_once_the_layer_is_gone_merges_nothing_and_stops(self):
         # Arrange - the merge holds neither the stage nor the layer, so both go when the test lets go of them

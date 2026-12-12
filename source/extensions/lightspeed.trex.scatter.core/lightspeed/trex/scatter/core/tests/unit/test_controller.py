@@ -2643,15 +2643,16 @@ class TestScatterBrushControllerPreview(omni.kit.test.AsyncTestCase):
         )
 
     def _paint_with_merging_left(self) -> ScatterStrokeCommand:
-        """Paint six placements, then two more in a stroke whose commit merges only one of the six."""
+        """Paint six placements, then two more in a stroke that leaves the six to be merged after it."""
         self._paint_merging(6)
-        # A commit already out of time that must merge one placement stands in for one that runs out after dozens.
-        with (
-            mock.patch.object(commands_module, "_COMMIT_MERGE_AT_LEAST", 1),
-            mock.patch.object(commands_module, "_COMMIT_MERGE_BUDGET", -1.0),
-        ):
+        # A commit that merges nothing itself stands in for one whose strokes before it are too many to merge then.
+        with mock.patch.object(commands_module, "_COMMIT_MERGE_AT_MOST", 0):
             self._paint_merging(2, start=6)
         return omni.kit.undo.get_undo_stack()[-1].command
+
+    def _merge_without_waiting_for_quiet(self) -> None:
+        """Let the merge behind the preview start at once, as it does once the application has been quiet."""
+        self._stack.enter_context(mock.patch.object(controller_module, "_MERGE_QUIET_SECONDS", 0.0))
 
     async def _until(self, done: Callable[[], bool]) -> None:
         """Let the application update until ``done`` says so, failing the test when it never does."""
@@ -2834,23 +2835,42 @@ class TestScatterBrushControllerPreview(omni.kit.test.AsyncTestCase):
         # Assert
         self.preview_changed.assert_not_called()
 
-    async def test_begin_preview_of_a_stroke_with_merging_left_merges_the_rest_over_the_updates_after_it(self):
+    async def test_begin_preview_of_a_stroke_with_merging_left_merges_it_over_the_updates_after_it(self):
         # Arrange
         command = self._paint_with_merging_left()
         merged_at_commit = command.instanced_count
+        self._merge_without_waiting_for_quiet()
 
         # Act
         self.controller.begin_preview(self._CONTEXT)
         await self._until(lambda: not self.controller.merging_in_background)
 
         # Assert
-        self.assertEqual(merged_at_commit, 1)
+        self.assertEqual(merged_at_commit, 0)
         self.assertFalse(command.merge_pending)
         self.assertEqual(command.instanced_count, 6)
+
+    async def test_merging_behind_the_preview_takes_twice_as_many_placements_at_each_slice(self):
+        # Arrange - slices that start at one placement, standing in for the sixteen they start at
+        command = self._paint_with_merging_left()
+        self._merge_without_waiting_for_quiet()
+        self._stack.enter_context(mock.patch.object(controller_module, "_MERGE_SLICE_START", 1))
+        merged = [0]
+        self.controller.begin_preview(self._CONTEXT)
+
+        # Act
+        while self.controller.merging_in_background and len(merged) < 100:
+            await omni.kit.app.get_app().next_update_async()
+            if command.instanced_count != merged[-1]:
+                merged.append(command.instanced_count)
+
+        # Assert - one, then two, then the three that were left of the four it would have taken
+        self.assertEqual(merged, [0, 1, 3, 6])
 
     async def test_merging_behind_the_preview_tells_subscribers_once_when_it_has_finished(self):
         # Arrange
         self._paint_with_merging_left()
+        self._merge_without_waiting_for_quiet()
         finished = mock.Mock()
         subscription = self.controller.subscribe_merge_finished(finished)
         self.addCleanup(lambda: subscription)
@@ -2873,9 +2893,24 @@ class TestScatterBrushControllerPreview(omni.kit.test.AsyncTestCase):
         # Assert
         self.assertFalse(self.controller.merging_in_background)
 
-    async def test_merging_behind_the_preview_waits_while_an_interaction_is_in_progress(self):
-        # Arrange
+    async def test_merging_behind_the_preview_waits_until_the_application_has_been_quiet_for_a_while(self):
+        # Arrange - the quiet it waits for is the default second, which four updates do not last
         command = self._paint_with_merging_left()
+        self.controller.begin_preview(self._CONTEXT)
+
+        # Act
+        for _ in range(4):
+            await omni.kit.app.get_app().next_update_async()
+
+        # Assert
+        self.assertTrue(self.controller.merging_in_background)
+        self.assertTrue(command.merge_pending)
+        self.assertEqual(command.instanced_count, 0)
+
+    async def test_merging_behind_the_preview_waits_while_an_interaction_is_in_progress(self):
+        # Arrange - a stroke, a live edit or a gizmo drag
+        command = self._paint_with_merging_left()
+        self._merge_without_waiting_for_quiet()
         token = begin_interaction(self.stage)
         self.addCleanup(end_interaction, token)
         self.controller.begin_preview(self._CONTEXT)
@@ -2887,7 +2922,23 @@ class TestScatterBrushControllerPreview(omni.kit.test.AsyncTestCase):
         # Assert
         self.assertTrue(self.controller.merging_in_background)
         self.assertTrue(command.merge_pending)
-        self.assertEqual(command.instanced_count, 1)
+        self.assertEqual(command.instanced_count, 0)
+
+    async def test_merging_behind_the_preview_waits_while_a_mouse_button_is_held(self):
+        # Arrange - the camera is turned and a slider dragged with a button down
+        command = self._paint_with_merging_left()
+        self._merge_without_waiting_for_quiet()
+        self._stack.enter_context(mock.patch.object(controller_module, "_pointer_held", return_value=True))
+        self.controller.begin_preview(self._CONTEXT)
+
+        # Act
+        for _ in range(4):
+            await omni.kit.app.get_app().next_update_async()
+
+        # Assert
+        self.assertTrue(self.controller.merging_in_background)
+        self.assertTrue(command.merge_pending)
+        self.assertEqual(command.instanced_count, 0)
 
     async def test_merging_behind_the_preview_stops_once_anything_else_is_done(self):
         # Arrange
@@ -2900,7 +2951,7 @@ class TestScatterBrushControllerPreview(omni.kit.test.AsyncTestCase):
 
         # Assert - what the stroke had not merged stays loose, for the next stroke to merge
         self.assertTrue(command.merge_pending)
-        self.assertEqual(command.instanced_count, 1)
+        self.assertEqual(command.instanced_count, 0)
 
     async def test_destroy_while_merging_behind_the_preview_stops_the_merging(self):
         # Arrange
@@ -2912,7 +2963,7 @@ class TestScatterBrushControllerPreview(omni.kit.test.AsyncTestCase):
 
         # Assert
         self.assertFalse(self.controller.merging_in_background)
-        self.assertEqual(command.instanced_count, 1)
+        self.assertEqual(command.instanced_count, 0)
         # tearDown destroys the controller it finds, and a controller is destroyed once.
         self.controller = controller_module.ScatterBrushController()
 

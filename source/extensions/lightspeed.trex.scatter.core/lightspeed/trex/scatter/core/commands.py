@@ -29,7 +29,6 @@ __all__ = [
     "clear_recorded_origins",
 ]
 
-import time
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from typing import Any
@@ -60,11 +59,15 @@ from .placement import (
 )
 
 _LOG_PREFIX = "[lightspeed.trex.scatter.core]"
-# What a stroke merges of the strokes before it as it is committed, at mouse-up: enough that a small stroke is merged
-# there and then, and little enough that the artist does not feel it. The rest is merged over the updates after it.
-_COMMIT_MERGE_BUDGET = 0.008
-_COMMIT_MERGE_AT_LEAST = 32
-_clock = time.perf_counter
+# Most placements of the strokes before it a stroke merges as it is committed, at mouse-up. A merge of any size
+# makes the renderer take stock of the scene, a tenth of a second in the toolkit viewport before the placements
+# themselves are counted, so one that would be cut short there is not begun: it is left whole for the moments the
+# artist is not painting in.
+_COMMIT_MERGE_AT_MOST = 32
+# Placements a stroke leaves for those moments, in each container. Past it the stroke merges the oldest at once, so
+# that painting on without a pause bounds what piles up, and with it the cost of every stamp in that container,
+# instead of ending in one merge of everything.
+_LOOSE_BACKLOG_LIMIT = 6000
 
 
 class ScatterStrokeKind(StrEnum):
@@ -91,9 +94,11 @@ class ScatterStrokeCommand(omni.kit.commands.Command):
     ERASE stroke undoes and repeats the instancer entries it erased the same way.
 
     Merging thousands of placements takes seconds, which a stroke must not hold the mouse-up for. The first ``do()``
-    merges a little and leaves the rest to :meth:`continue_merge`, which whoever owns the update loop calls while the
-    stroke is still the last thing done; whatever it never gets to stays loose, for the next stroke to merge. Only a
-    container too full to be merged a slice at a time is merged whole, there and then.
+    merges them there and then only when they are few. Otherwise it leaves them to :meth:`continue_merge`, which
+    whoever owns the update loop calls, between the artist's strokes, while this stroke is still the last thing
+    done; whatever it never gets to stays loose, for the next stroke to merge. Two things are still merged at once:
+    what a container holds beyond ``_LOOSE_BACKLOG_LIMIT`` placements to merge, so that stroke after stroke with no
+    pause between cannot pile them up, and a container too full to be merged a slice at a time, whole.
     """
 
     def __init__(
@@ -173,7 +178,7 @@ class ScatterStrokeCommand(omni.kit.commands.Command):
         """PLACE only: the instancers the stroke has merged earlier placements into so far."""
         return {edit.instancer_path for edit in self._instancing or ()}
 
-    def continue_merge(self, deadline: float | None = None) -> set[Sdf.Path]:
+    def continue_merge(self, count: int | None = None) -> set[Sdf.Path]:
         """Merge more of the earlier placements the first ``do()`` left loose.
 
         What is merged joins the stroke's undo step, exactly as if the first ``do()`` had merged it. Call it only
@@ -181,7 +186,7 @@ class ScatterStrokeCommand(omni.kit.commands.Command):
         being prims.
 
         Args:
-            deadline: Value of ``time.perf_counter`` to stop at, or None to merge everything that is left.
+            count: Placements to look at, oldest first, or None for all that are left.
 
         Returns:
             The instancers that gained entries; empty when nothing was left or the layer is gone.
@@ -194,7 +199,7 @@ class ScatterStrokeCommand(omni.kit.commands.Command):
         if layer is None:
             self._merge = None
             return set()
-        merge.step(layer, _context_stage(self._context_name), deadline, at_least=1)
+        merge.step(layer, _context_stage(self._context_name), count)
         if merge.done:
             self._merge = None
         return merge.changed_instancers
@@ -262,7 +267,9 @@ class ScatterStrokeCommand(omni.kit.commands.Command):
             # Too full for slices: each would cost the size of the container. One pause now is the lesser evil.
             merge.step(layer, stage)
         else:
-            merge.step(layer, stage, _clock() + _COMMIT_MERGE_BUDGET, _COMMIT_MERGE_AT_LEAST)
+            merge.trim(layer, stage, _LOOSE_BACKLOG_LIMIT)
+            if merge.pending_count <= _COMMIT_MERGE_AT_MOST:
+                merge.step(layer, stage)
         self._merge = None if merge.done else merge
 
 

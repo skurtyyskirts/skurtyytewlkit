@@ -111,8 +111,8 @@ _INSTANCE_STROKES_TOOLTIP = (
     "Merge painted placements into PointInstancers, a few per patch, which the game draws from one copy of each "
     "asset's geometry instead of one replacement per blade.\n\n"
     "- The stroke just painted stays as prims, so it can be tuned and undone in one step\n"
-    "- Painting the next stroke merges everything else, a little at a time in the moments after it; undoing that "
-    "stroke gives it back as prims\n"
+    "- Painting the next stroke merges everything else once you have stopped for a moment, not at mouse-up; undoing "
+    "that stroke gives it back as prims\n"
     "- Flooding and Instance All merge at once\n"
     "- Off, every placement stays a prim of its own"
 )

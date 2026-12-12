@@ -20,7 +20,6 @@ __all__ = [
     "APERTURE_PBR_TEXTURE_INPUTS",
     "INSTANCER_ENTRY_LIMIT",
     "LIVE_EDIT_SOFT_LIMIT",
-    "MERGE_TIME_BUDGET",
     "NORMAL_TYPE_ENCODINGS",
     "RANGE_PAIRS",
     "REAPPLIABLE_FIELDS",
@@ -268,7 +267,6 @@ from .group_models import (
 from .groups import ScatterGroupsCore, group_settings
 from .instancing import (
     INSTANCER_ENTRY_LIMIT,
-    MERGE_TIME_BUDGET,
     SMOOTH_MERGE_CHILD_LIMIT,
     brush_spec_paths,
     InstanceBlock,

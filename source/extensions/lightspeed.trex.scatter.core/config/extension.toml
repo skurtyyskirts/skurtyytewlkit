@@ -23,6 +23,7 @@ icon = "data/icon.png"
 "omni.flux.service.shared" = {}
 "omni.flux.utils.common" = {}
 "omni.flux.validator.factory" = {}
+"omni.appwindow" = {}
 "omni.kit.commands" = {}
 "omni.usd" = {}
 

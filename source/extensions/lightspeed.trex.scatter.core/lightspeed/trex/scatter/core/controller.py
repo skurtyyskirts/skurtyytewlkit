@@ -37,7 +37,9 @@ from enum import Enum
 from typing import TYPE_CHECKING
 
 import carb
+import carb.input
 import carb.settings
+import omni.appwindow
 import omni.kit.app
 import omni.kit.commands
 import omni.kit.undo
@@ -58,7 +60,7 @@ from .assets import (
     read_authored_asset_up_axis,
 )
 from .commands import ScatterStrokeCommand, ScatterStrokeKind
-from .instancing import MERGE_TIME_BUDGET, instanced_points, instancers_of_selection
+from .instancing import instanced_points, instancers_of_selection
 from .materials import asset_source_hash, build_materials_payload, resolve_asset_texture_set
 from .picking import create_surface_picker
 from .placement import existing_placement_points, flood_sample_count, generate_flood, scene_scatter_cost
@@ -99,7 +101,23 @@ _FLOOD_OVERSAMPLE = 4
 _FOREIGN_ASSETS_NOTE = "*assets of another project*"
 # Assets of another project a status names before it counts the rest, so the line stays readable.
 _FOREIGN_ASSETS_NAMED = 3
-# Clock the background merge is timed with; tests replace it to decide when a slice runs out of time.
+# Seconds nothing may have been dragged for, and no mouse button held, before the strokes behind the previewed one
+# are merged. In the toolkit viewport a merge of any size costs a tenth of a second before its placements are
+# counted, and more than a millisecond for each of those, which is the renderer exchanging one mesh for another: it
+# cannot be made unfelt, only kept out of the artist's way.
+_MERGE_QUIET_SECONDS = 1.0
+# Placements the first slice of a merge takes, and the most any slice does. Each slice takes twice the one before
+# while the application stays quiet: an artist who comes straight back to paint waits for a small one, and one who
+# has looked away for a few seconds is not kept waiting through a hundred of them. The largest holds the toolkit
+# viewport for about half a second, which is the longest the brush can be kept from answering.
+_MERGE_SLICE_START = 16
+_MERGE_SLICE_LIMIT = 256
+_POINTER_BUTTONS = (
+    carb.input.MouseInput.LEFT_BUTTON,
+    carb.input.MouseInput.RIGHT_BUTTON,
+    carb.input.MouseInput.MIDDLE_BUTTON,
+)
+# Clock the quiet before a merge is timed with; tests replace it.
 _clock = time.perf_counter
 
 
@@ -940,7 +958,7 @@ class ScatterBrushController:
 
     @property
     def merging_in_background(self) -> bool:
-        """Whether strokes painted before the previewed one are still being merged, a slice at each update."""
+        """Whether strokes painted before the previewed one are still waiting to be, or being, merged."""
         return self._merge_task is not None and not self._merge_task.done()
 
     def end_preview(self) -> None:
@@ -1065,12 +1083,12 @@ class ScatterBrushController:
         return preview
 
     def _merge_behind_preview(self) -> None:
-        """Start merging, an update at a time, what the previewed stroke left loose of the strokes before it.
+        """Start merging, between the artist's strokes, what the previewed stroke left loose of the ones before it.
 
-        A stroke merges only a little of the strokes before it as it is committed, so that mouse-up is not held for
-        the seconds a stroke of thousands takes. The rest is merged here, a slice at each update, for as long as
-        that stroke is the preview, which is to say while nothing else has been done: an edit made after the stroke
-        may rely on those placements still being prims.
+        A stroke merges the strokes before it at mouse-up only when they are few, so that mouse-up is not held for
+        the seconds a stroke of thousands takes. The rest is merged here for as long as that stroke is the preview,
+        which is to say while nothing else has been done: an edit made after the stroke may rely on those
+        placements still being prims.
         """
         preview = self._preview
         if preview is None or not preview.command.merge_pending:
@@ -1085,23 +1103,34 @@ class ScatterBrushController:
             self._merge_task = None
 
     async def _merge_while_previewed(self) -> None:
-        """Merge a slice of the previewed stroke's leftover at every update, until none is left or the preview ends.
+        """Merge the previewed stroke's leftover, a slice at an update, once the application has been quiet a while.
 
-        Nothing is merged while a stroke, a live edit or a gizmo drag is in progress: each of them reads the scatter
-        on the stage when it starts and would be working from what a slice has since changed. A slice's stand-in
-        entries are authored in the same update, so its placements never go missing for a frame.
+        A merge cannot be made unfelt in the toolkit viewport, so it is kept out of the way instead. Nothing is
+        merged while anything is dragged, a paint stroke included, or a mouse button is held, nor for
+        ``_MERGE_QUIET_SECONDS`` after: that is when the artist paints, turns the camera or tunes the stroke. After
+        that each slice takes twice the placements of the one before, and starts small again whenever the quiet is
+        broken. A slice's stand-in entries are authored in the same update, so its placements never go missing for
+        a frame.
         """
         app = omni.kit.app.get_app()
         interactions = get_interactive_usd_notice_service()
+        quiet_since = _clock()
+        slice_size = _MERGE_SLICE_START
         try:
             while True:
                 await app.next_update_async()
                 preview = self._current_preview()
                 if preview is None or not preview.command.merge_pending:
                     return
-                if interactions.is_any_interaction_active():
+                now = _clock()
+                if interactions.is_any_interaction_active() or _pointer_held():
+                    quiet_since = now
+                    slice_size = _MERGE_SLICE_START
                     continue
-                flush_instancer_previews(preview.command.continue_merge(_clock() + MERGE_TIME_BUDGET))
+                if now - quiet_since < _MERGE_QUIET_SECONDS:
+                    continue
+                flush_instancer_previews(preview.command.continue_merge(slice_size))
+                slice_size = min(slice_size * 2, _MERGE_SLICE_LIMIT)
         except Exception as exc:  # noqa: BLE001 - runs on the update loop, which a merge must never break.
             carb.log_error(f"{_LOG_PREFIX} Merging painted scatter in the background failed: {exc}")
         finally:
@@ -1384,6 +1413,19 @@ def flood_targets(
         scene_prim_limit=settings.scene_prim_limit,
         scene_rendered_prims=scene_prims_at_start + rendered_prims,
     )
+
+
+def _pointer_held() -> bool:
+    """Return whether a mouse button is held down in the application window.
+
+    The camera is turned and a slider is dragged with a button down, and neither says so any other way.
+    """
+    window = omni.appwindow.get_default_app_window()
+    mouse = None if window is None else window.get_mouse()
+    if mouse is None:
+        return False
+    read = carb.input.acquire_input_interface().get_mouse_value
+    return any(read(mouse, button) for button in _POINTER_BUTTONS)
 
 
 _DRIVERS: dict[str, ReapplyDriver] = {}

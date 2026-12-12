@@ -19,7 +19,6 @@ from __future__ import annotations
 
 __all__ = [
     "INSTANCER_ENTRY_LIMIT",
-    "MERGE_TIME_BUDGET",
     "SMOOTH_MERGE_CHILD_LIMIT",
     "InstanceBlock",
     "InstancedEraser",
@@ -43,7 +42,6 @@ __all__ = [
 import hashlib
 import itertools
 import re
-import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, fields
 
@@ -130,19 +128,12 @@ _LOG_PREFIX = "[lightspeed.trex.scatter.core]"
 # large stroke would otherwise flood it with.
 _CHANGE_LISTENERS: list[Callable[[Sdf.Layer, Sdf.Path], None]] = []
 
-MERGE_TIME_BUDGET = 0.008
-"""Seconds of one update a merge that is spread over updates may spend on the placements it merges.
-
-What it costs the stage to be told a container lost children comes on top, and follows the children the container
-holds rather than the placements merged: about 5 ms for 4,000.
-"""
-
 SMOOTH_MERGE_CHILD_LIMIT = 12000
 """Most children a container may hold for its placements to be merged a slice at a time.
 
 Taking some of a prim's children away costs the number it holds, in the layer and again on the stage, however few
-go: measured at about 5 ms a slice for 4,000 children, 13 ms for 12,000 and 110 ms for 40,000. Past this size every
-slice would be a hitch of its own, and merging the whole stroke in one edit, as a pause, is the lesser evil.
+go: measured at about 5 ms a slice for 4,000 children, 13 ms for 12,000 and 110 ms for 40,000. Past this size
+merging the whole stroke in one edit is the lesser evil.
 """
 
 INSTANCER_ENTRY_LIMIT = 4096
@@ -153,13 +144,6 @@ thousand wrote, composed and compared fifty thousand, at every merge and every f
 size a patch is several of them and each of those costs stays the same however large the field grows. One merge that
 brings more than this many placements still makes one instancer of them.
 """
-
-# Seconds the layer takes to remove one child of a prim, for each child that prim holds: 25 ns, measured.
-_SIBLING_REMOVAL_COST = 25e-9
-# Seconds a placement costs after it has been read and before a step returns, whatever the container holds: its copy
-# into the snapshot that undo restores it from, and its entry in the viewport stand-in. Measured at 55 and 120 us.
-_SLICE_COST_PER_PLACEMENT = 175e-6
-_clock = time.perf_counter
 
 
 @dataclass
@@ -427,9 +411,10 @@ class InstancedEraser:
 class LooseMerge:
     """The loose placements a layer authored when this was created, on their way into their patches' instancers.
 
-    :meth:`step` merges them all, or as many as fit in the time it is given, so a stroke of thousands is merged over
-    the updates that follow it instead of holding the application still. What there is to merge is decided once,
-    here: a placement authored later, or split out of an instancer to be edited, is not this merge's to take.
+    :meth:`step` merges them all, or as many as it is asked to, so a stroke of thousands can be merged a slice at a
+    time, between the artist's strokes, instead of holding the mouse-up of the next one. What there is to merge is
+    decided once, here: a placement authored later, or split out of an instancer to be edited, is not this merge's
+    to take.
 
     Each patch gets one :class:`InstancingEdit`, which grows as its placements are merged and reverts all of them at
     once. Neither the layer nor the stage is kept: a merge can outlive the stage it was started on, and must not
@@ -518,10 +503,13 @@ class LooseMerge:
         """Give up what is left: those placements stay loose, for a later merge to take."""
         self._pending.clear()
 
-    def step(
-        self, layer: Sdf.Layer, stage: Usd.Stage | None = None, deadline: float | None = None, at_least: int = 0
-    ) -> int:
-        """Merge the placements still to merge, or as many of them as there is time for.
+    @property
+    def pending_count(self) -> int:
+        """How many placements are still to look at; fewer than that are merged when some of them cannot be."""
+        return sum(len(names) for _, names in self._pending)
+
+    def step(self, layer: Sdf.Layer, stage: Usd.Stage | None = None, count: int | None = None) -> int:
+        """Merge the placements still to merge, or the next ``count`` of them.
 
         Whatever a step merges is whole when it returns: those placements are entries of their instancer and no
         longer prims, so the layer can be saved, or the merge undone, between any two steps.
@@ -529,31 +517,62 @@ class LooseMerge:
         Args:
             layer: The layer the merge was created on.
             stage: Stage the layer belongs to, so a new instancer does not take a name another layer already uses.
-            deadline: Value of the module clock to stop at, or None to merge everything. What the placements read
-                so far are still going to cost is counted before it is spent, so a step ends close to its deadline.
-            at_least: Placements to merge before the deadline is looked at, so a step always moves on and a merge
-                this small is done in one.
+            count: Placements to look at, oldest first, or None for all that are left. Looked at, not merged: a
+                placement that cannot be merged takes as long to find out about, so it counts too.
 
         Returns:
             How many placements this step merged.
         """
         self._changed = set()
         merged = 0
+        left = count
         with Sdf.ChangeBlock():
-            while self._pending:
+            while self._pending and (left is None or left > 0):
                 container_path, names = self._pending[-1]
                 container = layer.GetPrimAtPath(container_path)
                 if container is None or not names:
                     self._pending.pop()
                     continue
-                candidates, out_of_time = _take_candidates(layer, container, names, deadline, at_least - merged)
+                before = len(names)
+                candidates = _take_candidates(layer, container, names, left)
+                if left is not None:
+                    left -= before - len(names)
                 if candidates:
                     self._merge(layer, stage, container, candidates)
                     merged += len(candidates)
                 if not names:
                     self._pending.pop()
-                if out_of_time:
-                    break
+        return merged
+
+    def trim(self, layer: Sdf.Layer, stage: Usd.Stage | None = None, keep: int = 0) -> int:
+        """Merge now, in one edit per container, all but the newest ``keep`` placements each has still to merge.
+
+        A merge spread over updates only keeps up while there are updates to spare. Stroke after stroke with no
+        pause between them leaves none, and what was left loose would pile up in its container, where every stamp
+        and every slice costs the number of children it holds, until the container had to be merged whole in one
+        pause of seconds. Trimming as each stroke commits keeps the pile bounded and spreads that pause over the
+        strokes, none of it longer than merging the stroke before used to be.
+
+        Args:
+            layer: The layer the merge was created on.
+            stage: Stage the layer belongs to, so a new instancer does not take a name another layer already uses.
+            keep: Placements to leave for :meth:`step` in each container, the newest ones.
+
+        Returns:
+            How many placements were merged.
+        """
+        merged = 0
+        with Sdf.ChangeBlock():
+            for container_path, names in self._pending:
+                container = layer.GetPrimAtPath(container_path)
+                excess = len(names) - max(keep, 0)
+                if container is None or excess <= 0:
+                    continue
+                candidates = _take_candidates(layer, container, names, excess)
+                if candidates:
+                    self._merge(layer, stage, container, candidates)
+                    merged += len(candidates)
+            self._pending = [(container_path, names) for container_path, names in self._pending if names]
         return merged
 
     def _merge(
@@ -913,36 +932,29 @@ def _container_name_of(instancer: Usd.Prim) -> str:
 
 
 def _take_candidates(
-    layer: Sdf.Layer, container: Sdf.PrimSpec, names: list[str], deadline: float | None, at_least: int
-) -> tuple[list[tuple[Sdf.PrimSpec, tuple[str, tuple]]], bool]:
-    """Take names off the end of ``names`` until they or the time run out, keeping the placements that can merge.
+    layer: Sdf.Layer, container: Sdf.PrimSpec, names: list[str], limit: int | None = None
+) -> list[tuple[Sdf.PrimSpec, tuple[str, tuple]]]:
+    """Take names off the end of ``names``, keeping the placements among them that can merge.
 
     Args:
         layer: Layer the container is authored in.
         container: Container the names are children of.
         names: Placement names still to look at, last first; the ones looked at are removed.
-        deadline: Value of the module clock to stop at, or None to look at every name.
-        at_least: Placements to keep before the deadline is looked at.
+        limit: Most names to look at, or None for all of them.
 
     Returns:
-        The placements to merge, each with its signature, and whether the time ran out before the names did.
+        The placements to merge, each with its signature.
     """
     container_path = container.path
-    # What each placement kept is still going to cost once it has been read: its removal from the container, which
-    # follows how many children that holds, its snapshot and its stand-in entry.
-    after_read = (
-        0.0 if deadline is None else len(container.nameChildren) * _SIBLING_REMOVAL_COST + _SLICE_COST_PER_PLACEMENT
-    )
     candidates: list[tuple[Sdf.PrimSpec, tuple[str, tuple]]] = []
-    while names:
+    looked = 0
+    while names and (limit is None or looked < limit):
         child = layer.GetPrimAtPath(container_path.AppendChild(names.pop()))
+        looked += 1
         signature = None if child is None else _instanceable_signature(child)
         if signature is not None:
             candidates.append((child, signature))
-        # Looked at after every name, kept or not: a container of placements that cannot merge still takes time.
-        if deadline is not None and len(candidates) >= at_least and _clock() + len(candidates) * after_read >= deadline:
-            return candidates, True
-    return candidates, False
+    return candidates
 
 
 def _merge_edit(

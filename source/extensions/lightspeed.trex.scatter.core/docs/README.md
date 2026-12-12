@@ -239,12 +239,14 @@ prototypes it needs from its snapshot, and removes the loose prims; `uninstance`
 by id, so an edit is undone correctly whatever else the instancer gained since, as long as later edits were undone
 first, which the undo stack guarantees. A PLACE `ScatterStrokeCommand` with `instance_others` merges every other loose
 placement of its layer as part of its own undo step: the stroke before it has just stopped being the preview. It does
-not do so all at once. `LooseMerge` decides what there is to merge when the stroke commits and merges it a `step` at a
-time, each step leaving the layer whole: the command merges a first slice at mouse-up (32 placements or 8 ms), and
-the controller merges another at every update for as long as that stroke is the preview, which is to say while
-nothing else has been done, and never while a stroke, a live edit or a gizmo drag is in progress. Whatever it does not
-get to stays loose for the next stroke to take up. Undoing the stroke stops the merge and gives back whatever it had
-merged, among the placements that were still loose, in the order they had. A flood merges itself as well, in one edit.
+not do so at mouse-up unless they are few (32 or fewer). `LooseMerge` decides what there is to merge when the stroke
+commits and merges it a `step` at a time, each step leaving the layer whole, and the controller takes those steps
+between the artist's strokes: only while that stroke is the preview, which is to say while nothing else has been
+done, never while anything is dragged or a mouse button is held, and not until the application has been quiet for a
+second. Each slice takes twice the placements of the one before, from 16 up to 256, and starts small again when the
+quiet is broken. Whatever a merge does not get to stays loose for the next stroke to take up. Undoing the stroke stops
+the merge and gives back whatever it had merged, among the placements that were still loose, in the order they had.
+A flood merges itself as well, in one edit.
 `ScatterInstanceCommand` (Instance All) and `ScatterSplitCommand` cover the
 rest, and an erase stroke removes entries through `InstancedEraser`, whose edits the erase command undoes and repeats.
 A placement carrying anything an entry could not hold, such as a visibility or a texture set on it by hand, is left
@@ -334,22 +336,29 @@ with the size of the capture or the strength of the settings:
   the budget and stop the sync moving. A stage opened with 30,000 instanced placements fills in over about six
   seconds, some 300 a frame at 16 frames a second, and 100,000 over about half a minute at 11, where one frame used
   to hold the application still for nine seconds at 30,000. Smaller syncs are authored in one go, so a patch that
-  was just merged does not vanish and grow back, and a merge spread over updates syncs its instancer in the same
-  update as each slice (`flush_instancer_previews`), so the placements it swaps are never missing for a frame. A
+  was just merged does not vanish and grow back, and a merge done in slices syncs its instancer in the same update
+  as each slice (`flush_instancer_previews`), so the placements it swaps are never missing for a frame. A
   resync of the capture, as from a layer muted or added, re-checks each stand-in against what it already shows
   instead of rebuilding all of them, and an instancer whose stand-in fails is logged and skipped without stopping
   the others.
-- **Merging behind the brush.** Merging a stroke costs about 0.35 ms a placement, a third of it reading each
-  placement back to check that an instancer entry can hold all it carries, and none of it can be done once for
-  many: 0.65 s for a stroke of 2,000 and 7.5 s for one of 20,000, which used to be spent at the mouse-up of the
-  stroke after it. Now it is spread: a slice of about 20 placements at each update costs 15 ms (13 ms behind a
-  stroke of 500, 21 ms behind one of 5,000), so 2,000 placements are merged over 1.5 s and 5,000 over 6 s in which
-  the application keeps answering. Two things keep a slice that cheap. The instancers are bounded (`INSTANCER_ENTRY_LIMIT`), because an
-  instancer's entries are a dozen arrays and an array is authored whole: into a patch of 50,000 entries a slice of
-  18 placements cost 68 ms, and costs 15 into instancers of 4,096. And a container is merged in slices only up to
-  `SMOOTH_MERGE_CHILD_LIMIT` (12,000) children, because taking some of a prim's children away costs the number it
-  holds, in the layer and again on the stage: 5 ms a slice at 4,000 children, 13 ms at 12,000 and 110 ms at 40,000.
-  Past that a stroke is merged in one edit at mouse-up, as before. All measured without a renderer attached.
+- **Merging behind the brush.** Merging a stroke used to be done at the mouse-up of the stroke after it. In the
+  toolkit viewport that is not a cost this extension can lower: HdRemix exchanges one mesh for another for every
+  placement that goes from a prim to an entry of the stand-in, and a merge of any size makes it take stock of the
+  scene first. Measured in the viewport test harness, a merge costs about 0.11 s plus 1.4 ms a placement (0.3 ms of
+  it this extension's own reading, snapshot and removal), so the stroke after one of 2,000 placements held the
+  application for 3 s at mouse-up. Cut into slices of 20 it took 15 s at seven frames a second, since every slice
+  pays the 0.11 s again. So the merge is neither done at mouse-up nor spread thin; it is moved to where the artist is
+  not painting. The mouse-up of that next stroke now takes 25 ms. Once nothing has been dragged and no mouse button
+  held for a second, the merge runs in slices of 16, 32, 64 and so on up to 256 placements, the largest holding the
+  viewport about half a second, which is the longest the brush can be kept waiting by it; 2,000 placements are
+  merged within about four seconds of that quiet second. Two things bound what is left loose meanwhile. A stroke
+  merges at once whatever a container holds beyond 6,000 placements waiting, so painting on without a pause cannot
+  pile them up without limit; and a container of more than `SMOOTH_MERGE_CHILD_LIMIT` (12,000) children is merged
+  whole at mouse-up as before, because taking some of a prim's children away costs the number it holds, in the layer
+  and on the stage (5 ms a slice at 4,000 children, 110 ms at 40,000, without a renderer). The instancers are bounded
+  too (`INSTANCER_ENTRY_LIMIT`): an instancer's entries are a dozen arrays and an array is authored whole, so a slice
+  of 18 placements into a patch of 50,000 entries cost 68 ms without a renderer and costs 15 into instancers of
+  4,096.
 - **Padding across instances.** Padding is measured between the surface points placements were painted on, not
   between where they stand, so a vertical offset cannot be used to stack placements on one spot. A placement authored
   under a prototype stands on every instance of it, so a stroke that crosses from one instance to another of the same
@@ -534,15 +543,20 @@ holds no state of its own:
 - The scene limit counts rendered prims, which is what the Toolkit pays in memory, not how heavy each asset is: an
   asset of fifty prims costs several times what one of eight does at the same count. A scene of large assets should be
   given a lower limit by hand
-- A stroke is merged over the updates after the stroke that follows it, at about 15 ms an update without a renderer
-  attached, and only while that later stroke is the last thing done and nothing is being dragged. Painting again,
-  selecting or editing something else stops it, and what it had not merged stays loose until the next stroke takes
-  it up, or Instance All merges everything at once; a project saved in between holds those placements as prims
-- A container holding more than `SMOOTH_MERGE_CHILD_LIMIT` (12,000) placements is still merged in one edit at the
-  mouse-up of the next stroke, about 0.35 s per thousand placements merged, because slices of a container that size
-  would each be a pause of their own. That takes two strokes of six thousand placements one after the other
-- Undoing a stroke gives the stroke before it back as prims in one edit, about 0.15 s per thousand placements of it,
-  and Instance All and a flood merge in one edit too
+- Merging a stroke still costs what it cost, about 0.11 s and 1.4 ms a placement in the toolkit viewport; it is only
+  no longer paid at mouse-up. It is paid once the application has been quiet for a second, in slices of up to half a
+  second, and only while the stroke after it is the last thing done. Painting again, selecting or editing something
+  else stops it, and what it had not merged stays loose until the next stroke takes it up or Instance All merges
+  everything at once; a project saved in between holds those placements as prims
+- Painting on without ever pausing for that second leaves the placements loose. Past 6,000 of them waiting in a
+  container the next stroke merges the oldest at mouse-up after all, at the cost above, and a container holding more
+  than `SMOOTH_MERGE_CHILD_LIMIT` (12,000) placements is merged whole there. A patch is as cheap to paint on as it
+  was only once the strokes before have been merged
+- Removing that cost, rather than moving it, means the brush authoring one session-layer prim per placement from the
+  moment it is painted, with the layer holding only the instancer, so that a merge changes nothing the renderer
+  draws. Live edits and the gizmo would then have to edit instancer entries, which they do not do today
+- Undoing a stroke gives the stroke before it back as prims in one edit, and Instance All and a flood merge in one
+  edit too, at the same cost per placement; Instance All also shows what it merged at once rather than paced
 - A stroke slows down as it grows: each stamp is one edit the stage takes in, and taking it in costs more the more
   placements the container already holds (1.4 ms a stamp at the start of a stroke of 3,500 placements, 2 ms at its
   end, without a renderer attached). The stroke stays responsive, because it is paced, but the brush trails the
